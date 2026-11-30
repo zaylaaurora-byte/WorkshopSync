@@ -1,6 +1,7 @@
 # Runtime & user state
 steamcmd/
 settings.json
+custom_packs.json
 .offscript_manifest.json
 *.log
 

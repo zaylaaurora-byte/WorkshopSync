@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import sys
 import tempfile
@@ -28,6 +30,27 @@ from steam_api import (  # noqa: E402
     extract_workshop_ids,
     format_speed,
     resolve_input,
+    resolve_share_code_data,
+)
+from modpacks import (  # noqa: E402
+    CustomModpack,
+    decode_share_code,
+    delete_saved_pack,
+    encode_share_code,
+    export_syncpack,
+    extract_share_code,
+    import_syncpack,
+    load_saved_packs,
+    save_custom_pack,
+)
+from updater import (  # noqa: E402
+    APP_VERSION,
+    UpdateInfo,
+    check_for_update,
+    create_windows_updater_script,
+    download_update_asset,
+    is_newer_version,
+    parse_version,
 )
 from steamcmd_runner import (  # noqa: E402
     SteamCMDRunner,
@@ -380,6 +403,88 @@ class TestLiveSteamAPI(unittest.TestCase):
         self.assertIn("Moodle", res.items[0].title)
 
 
+class TestCustomModpacksAndSharing(unittest.TestCase):
+    def test_share_code_round_trip_and_compactness(self) -> None:
+        ids_190 = [str(2000000000 + i) for i in range(190)]
+        code = encode_share_code(
+            "Friday Night Zomboid Server",
+            "108600",
+            ids_190,
+            author="Zayla",
+            notes="Build 42 co-op pack",
+            source_id="3725160942",
+        )
+        self.assertTrue(code.startswith("WSYNC1:"))
+        self.assertLess(len(code), 1500)
+
+        discord_msg = f"Hey guys paste this into WorkshopSync:\n```text\n{code}\n```\nReady to play!"
+        self.assertEqual(extract_share_code(discord_msg), code)
+
+        decoded = decode_share_code(discord_msg)
+        self.assertEqual(decoded["n"], "Friday Night Zomboid Server")
+        self.assertEqual(decoded["a"], "108600")
+        self.assertEqual(decoded["by"], "Zayla")
+        self.assertEqual(decoded["note"], "Build 42 co-op pack")
+        self.assertEqual(decoded["src"], "3725160942")
+        self.assertEqual(decoded["ids"], ids_190)
+
+        with self.assertRaises(ValueError):
+            decode_share_code("not a valid code")
+        with self.assertRaises(ValueError):
+            decode_share_code("WSYNC1:!!!corrupt!!!")
+
+    def test_syncpack_file_and_local_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack = CustomModpack(
+                pack_id="my-pack-1",
+                title="Custom Co-op Pack",
+                app_id="108600",
+                author="Host",
+                notes="Load order verified",
+                source_id="3725160942",
+                items=[
+                    WorkshopItem("111", "Mod A", "108600", 1024, time_updated=500),
+                    WorkshopItem("222", "Mod B", "108600", 2048, time_updated=600, is_dependency=True),
+                ],
+            )
+            exported = export_syncpack(pack, root / "custom.syncpack")
+            self.assertTrue(exported.is_file())
+            imported = import_syncpack(exported)
+            self.assertEqual(imported.title, "Custom Co-op Pack")
+            self.assertEqual(imported.app_id, "108600")
+            self.assertEqual(imported.author, "Host")
+            self.assertEqual([i.item_id for i in imported.items], ["111", "222"])
+            self.assertTrue(imported.items[1].is_dependency)
+
+            saved = save_custom_pack(root, pack)
+            self.assertEqual(len(saved), 1)
+            reloaded = load_saved_packs(root)
+            self.assertEqual(len(reloaded), 1)
+            self.assertEqual(reloaded[0].title, "Custom Co-op Pack")
+
+            after_del = delete_saved_pack(root, "my-pack-1")
+            self.assertEqual(after_del, [])
+
+    def test_resolve_share_code_data_preserves_order(self) -> None:
+        decoded = {
+            "v": 1,
+            "n": "Squad Pack",
+            "a": "108600",
+            "ids": ["222", "111"],
+            "src": "999",
+        }
+        fake_details = {
+            "111": {"title": "Alpha", "consumer_app_id": "108600", "file_size": 100, "time_updated": 1},
+            "222": {"title": "Beta", "consumer_app_id": "108600", "file_size": 200, "time_updated": 2},
+        }
+        with mock.patch("steam_api.fetch_item_details", return_value=fake_details):
+            res = resolve_share_code_data(decoded)
+        self.assertEqual(res.title, "Squad Pack")
+        self.assertEqual(res.app_id, "108600")
+        self.assertEqual([it.item_id for it in res.items], ["222", "111"])
+
+
 class TestGuiSmoke(unittest.TestCase):
     def test_pyside_dashboard_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -396,7 +501,9 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertIsInstance(win.batch_chart, gui_app.BatchPillBarChart)
             self.assertGreaterEqual(win.preset_combo.count(), 15)
             self.assertEqual(win.mods_table.columnCount(), 7)
-            self.assertEqual(win.recent_btn.text(), "Recent ▾")
+            self.assertEqual(win.packs_btn.text(), "Packs ▾")
+            self.assertEqual(win.add_mods_btn.text(), "+ Add Mods")
+            self.assertEqual(win.customize_share_btn.text(), "Customize && Share")
             self.assertEqual(win.fix_folder_btn.text(), "Fix / Install Folder")
 
             sample_res = CollectionResult(
@@ -404,14 +511,58 @@ class TestGuiSmoke(unittest.TestCase):
                 "B42 STABLE - Essential Mods",
                 "108600",
                 True,
-                [WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100)],
+                [
+                    WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100),
+                    WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
+                ],
             )
             win._populate_table(sample_res)
             self.assertIn("B42 STABLE - Essential Mods", win.active_collection_label.text())
 
+            # Test append deduplication, reorder, and remove
+            win._on_append_succeeded(
+                CollectionResult(
+                    "custom",
+                    "Extra",
+                    "108600",
+                    True,
+                    [
+                        WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
+                        WorkshopItem("2950902979", "True Music", "108600", 88000, 300),
+                    ],
+                )
+            )
+            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2169435993", "2950902979"])
+            win._move_item_in_pack("2950902979", -1)
+            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979", "2169435993"])
+            win._remove_item_from_pack("2169435993")
+            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979"])
+            self.assertEqual(win._row_by_id["2950902979"], 1)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                pack = CustomModpack(
+                    pack_id="smoke-pack",
+                    title="Smoke Custom Pack",
+                    app_id="108600",
+                    items=list(win._current_result.items),
+                )
+                pack_dlg = gui_app.CustomizePackDialog(win, Path(tmp), pack)
+                self.assertTrue(pack_dlg.code_preview.text().startswith("WSYNC1:"))
+                pack_dlg._on_save_clicked()
+                self.assertTrue(pack_dlg.did_save)
+                self.assertEqual(len(load_saved_packs(Path(tmp))), 1)
+                pack_dlg.close()
+
+            sync_res = CollectionResult(
+                "3725160942",
+                "B42 STABLE - Essential Mods",
+                "108600",
+                True,
+                [WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100)],
+            )
             dlg = gui_app.SyncCheckDialog(
                 win,
-                sample_res,
+                sync_res,
                 {"3396446795": ("missing", [])},
                 {"3396446795": "Timeout"},
                 "SYNC-123456",
@@ -425,8 +576,125 @@ class TestGuiSmoke(unittest.TestCase):
             )
             self.assertIn("Project Zomboid", fix_dlg.game_combo.currentText())
             fix_dlg.close()
+
+            self.assertEqual(win.version_btn.text(), f"v{APP_VERSION}")
+            self.assertTrue(win.update_pill_btn.isHidden())
+            self.assertEqual(win.check_update_btn.text(), "Check for Updates")
+
+            up_info = UpdateInfo(
+                current_version=APP_VERSION,
+                latest_version="9.9.9",
+                is_available=True,
+                release_name="WorkshopSync v9.9.9",
+                release_notes="New release notes",
+                html_url="https://github.com/zaylaaurora-byte/WorkshopSync/releases/tag/v9.9.9",
+                asset_name="WorkshopSync.exe",
+                asset_url="https://example.com/WorkshopSync.exe",
+                asset_size=1024,
+            )
+            up_dlg = gui_app.UpdateDialog(win, up_info)
+            self.assertIn("9.9.9", up_dlg.windowTitle())
+            self.assertIn("New release notes", up_dlg.notes_edit.toPlainText())
+            up_dlg.close()
         finally:
             win.close()
+
+
+class _FakeHTTPResp:
+    def __init__(self, payload: bytes, headers: dict[str, str] | None = None) -> None:
+        self._bio = io.BytesIO(payload)
+        self.headers = headers or {}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._bio.read(n)
+
+    def __enter__(self) -> "_FakeHTTPResp":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class TestUpdater(unittest.TestCase):
+    def test_version_parsing_and_comparison(self) -> None:
+        self.assertEqual(parse_version("v1.2.0"), (1, 2, 0))
+        self.assertEqual(parse_version("1.3.2-beta"), (1, 3, 2))
+        self.assertTrue(is_newer_version("v1.3.0", "1.2.0"))
+        self.assertFalse(is_newer_version("1.2.0", "1.2.0"))
+        self.assertFalse(is_newer_version("v1.1.9", "1.2.0"))
+
+    def test_check_for_update_mocked(self) -> None:
+        release_json = {
+            "tag_name": "v2.0.0",
+            "name": "WorkshopSync v2.0.0",
+            "body": "Faster updates",
+            "html_url": "https://github.com/zaylaaurora-byte/WorkshopSync/releases/tag/v2.0.0",
+            "assets": [
+                {
+                    "name": "WorkshopSync-Windows.zip",
+                    "browser_download_url": "https://example.com/WorkshopSync-Windows.zip",
+                    "size": 500,
+                },
+                {
+                    "name": "WorkshopSync.exe",
+                    "browser_download_url": "https://example.com/WorkshopSync.exe",
+                    "size": 1234,
+                },
+            ],
+        }
+        raw = json.dumps(release_json).encode("utf-8")
+        with mock.patch("updater.urllib.request.urlopen", return_value=_FakeHTTPResp(raw)):
+            info = check_for_update(current_version="1.2.0")
+        self.assertTrue(info.is_available)
+        self.assertEqual(info.latest_version, "2.0.0")
+        self.assertEqual(info.asset_name, "WorkshopSync.exe")
+        self.assertEqual(info.asset_size, 1234)
+
+        same_raw = json.dumps({**release_json, "tag_name": "v1.2.0"}).encode("utf-8")
+        with mock.patch("updater.urllib.request.urlopen", return_value=_FakeHTTPResp(same_raw)):
+            same_info = check_for_update(current_version="1.2.0")
+        self.assertFalse(same_info.is_available)
+
+    def test_download_update_asset_validates_mz_and_creates_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_bytes = b"MZ" + b"\x00" * 100
+            info = UpdateInfo(
+                current_version="1.2.0",
+                latest_version="1.3.0",
+                is_available=True,
+                release_name="v1.3.0",
+                release_notes="",
+                html_url="https://example.com",
+                asset_name="WorkshopSync.exe",
+                asset_url="https://example.com/WorkshopSync.exe",
+                asset_size=len(valid_bytes),
+            )
+            with mock.patch(
+                "updater.urllib.request.urlopen",
+                return_value=_FakeHTTPResp(valid_bytes),
+            ):
+                downloaded = download_update_asset(info, root / "dl")
+            self.assertTrue(downloaded.is_file())
+            self.assertEqual(downloaded.read_bytes(), valid_bytes)
+
+            bad_info = UpdateInfo(**{**info.__dict__, "asset_size": 10})
+            with mock.patch(
+                "updater.urllib.request.urlopen",
+                return_value=_FakeHTTPResp(b"NOT_AN_EXE"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    download_update_asset(bad_info, root / "bad_dl")
+
+            script = create_windows_updater_script(
+                new_exe=downloaded,
+                target_exe=root / "Program Files" / "WorkshopSync.exe",
+                script_dir=root / "upd",
+            )
+            text = script.read_text(encoding="utf-8")
+            self.assertIn('move /y "%SRC%" "%DST%"', text)
+            self.assertIn('start "" "%DST%"', text)
+            self.assertIn("Program Files", text)
 
 
 if __name__ == "__main__":

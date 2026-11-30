@@ -19,7 +19,7 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 
 **WorkshopSync** automates the entire pipeline behind a modern dark dashboard:
 
-1. **Paste, drag & drop, or pick from `Recent ▾`** any Steam Workshop collection link, single mod link, or list of mod IDs.
+1. **Paste, drag & drop, or pick from `Packs ▾`** any Steam Workshop collection link, single mod link, `WSYNC1:...` Discord share code, or `.syncpack` file.
 2. **Universal Steam Game Auto-Discovery & Auto-Setup:** Scans your Steam `libraryfolders.vdf` & `appmanifest_*.acf` files across every drive, detects the game's real mods folder, and switches to **Game-Ready (Auto)** automatically.
 3. **Zero-Redownload Local Reuse:** If you already downloaded mods to another folder (like `Downloads\WorkshopMods`) or subscribed via Steam, WorkshopSync detects and unwraps those local copies into your game's mods folder in seconds—no re-downloading required.
 4. **Game-Ready Unwrapping & Installers:**
@@ -33,8 +33,11 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 ## Key Features
 
 - **Autonomous SteamCMD Engine:** Automatically downloads, initializes, and updates Valve's official `steamcmd.exe` under `%LOCALAPPDATA%\WorkshopSync` (or local `steamcmd/` when run from source).
+- **Custom Modpack Builder (`+ Add Mods` & `Customize & Share`):** Start from any Steam Workshop collection (or from scratch), add individual mods/collections/share-codes with automatic deduplication, reorder mods (**Move Up / Move Down**) or **Remove from Pack** via right-click, rename/add host notes, and save custom packs locally under **`Packs ▾`**.
+- **1-Click Friend Sharing (`WSYNC1:...` Discord Codes & `.syncpack`):** Copy a compact compressed **Discord Share Code** (`WSYNC1:...`) that fits right in Discord chat—even for 200+ mods—or export/drag-and-drop a **`.syncpack`** file so your whole group downloads the exact same customized pack.
 - **Live Real-Time Telemetry:** Real-time speed area chart (`MB/s`), per-batch pill-bar chart, live active mod & collection progress, and a scrolling **LIVESTREAM** SteamCMD console.
-- **Recent Collections Memory (`Recent ▾`):** Remembers previously fetched/downloaded collections so you can reload or re-sync any modpack in one click.
+- **Packs & Recent Collections Memory (`Packs ▾`):** Switch between your saved custom modpacks, `.syncpack` files, and recently fetched collections in one click.
+- **Built-In Auto-Updater:** Automatically checks GitHub Releases on launch (toggleable in Settings) with a non-intrusive top-bar `Update v...` pill, 1-click `.exe` self-update & restart for packaged installs, and `git pull` / latest `.exe` download for source installs.
 - **Clean Mod Renaming:** Strips noisy `[B42]` / `(Build 41/42)` tags so folders are named cleanly, with automatic collision protection.
 - **Per-Mod Open File Location (`📂`):** Click the folder icon on any mod row (or right-click → **Open File Location**) to jump straight to that mod in Windows Explorer.
 - **Verify & Mate Sync (`🔍 Verify & Sync`):** Generates a deterministic 6-character **Mate Sync Code** (`SYNC-XXXXXX`), lists any failed/missing/outdated mods with exact reasons, copies a Discord-ready report for friends, and fixes all broken mods in 1 click.

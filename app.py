@@ -14,6 +14,18 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from game_presets import detect_game_mod_dir, find_steam_libraries, list_preset_choices
+from modpacks import (
+    CustomModpack,
+    decode_share_code,
+    delete_saved_pack,
+    encode_share_code,
+    export_syncpack,
+    import_syncpack,
+    is_share_code,
+    load_saved_packs,
+    make_pack_id,
+    save_custom_pack,
+)
 from steam_api import (
     CollectionResult,
     WorkshopItem,
@@ -21,6 +33,7 @@ from steam_api import (
     format_bytes,
     format_speed,
     resolve_input,
+    resolve_share_code_data,
 )
 from steamcmd_runner import (
     DownloadSummary,
@@ -35,6 +48,15 @@ from steamcmd_runner import (
     parse_pz_mod_ids,
     prune_empty_dirs,
     resolve_installed_paths,
+)
+from updater import (
+    APP_VERSION,
+    UpdateInfo,
+    check_for_update,
+    download_update_asset,
+    is_frozen_exe,
+    launch_windows_self_update,
+    run_git_pull_update,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -102,8 +124,11 @@ class WorkerSignals(QtCore.QObject):
     progress_changed = QtCore.Signal(int, int, str)
     telemetry_received = QtCore.Signal(object)
     fetch_succeeded = QtCore.Signal(str, object, bool)
+    append_succeeded = QtCore.Signal(object)
     download_finished = QtCore.Signal(object)
     worker_failed = QtCore.Signal(str)
+    update_check_finished = QtCore.Signal(object, bool)
+    update_check_failed = QtCore.Signal(str, bool)
 
 
 class SpeedAreaChart(QtWidgets.QWidget):
@@ -798,6 +823,469 @@ class InstallToGameDialog(QtWidgets.QDialog):
         QtWidgets.QMessageBox.critical(self, "Install Failed", err)
 
 
+class AddModsDialog(QtWidgets.QDialog):
+    """Dark modal dialog to add Workshop mods, collections, IDs, or share codes to a pack."""
+
+    def __init__(self, parent: QtWidgets.QWidget, pack_title: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add Mods to Pack")
+        self.resize(560, 290)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hdr = QtWidgets.QLabel(f"Add Mods to \"{pack_title}\"")
+        hdr.setObjectName("BigTitle")
+        layout.addWidget(hdr)
+
+        hint = QtWidgets.QLabel(
+            "Paste one or more Steam Workshop URLs, collection URLs, numeric IDs, or a WSYNC1 share code.\n"
+            "Duplicate mods already in your queue will be skipped automatically."
+        )
+        hint.setObjectName("MutedSub")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.input_edit = QtWidgets.QPlainTextEdit()
+        self.input_edit.setObjectName("LogConsole")
+        self.input_edit.setPlaceholderText(
+            "Example:\n"
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=2169435993\n"
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=3725160942\n"
+            "or paste a friend's WSYNC1:... share code"
+        )
+        layout.addWidget(self.input_edit, stretch=1)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        paste_btn = QtWidgets.QPushButton("Paste Clipboard")
+        paste_btn.setObjectName("SecondaryBtn")
+        paste_btn.clicked.connect(self._on_paste)
+        btns.addWidget(paste_btn)
+        btns.addStretch(1)
+
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+
+        add_btn = QtWidgets.QPushButton("+ Resolve && Add")
+        add_btn.setObjectName("PrimaryBtn")
+        add_btn.clicked.connect(self.accept)
+        btns.addWidget(add_btn)
+        layout.addLayout(btns)
+
+    def _on_paste(self) -> None:
+        clip = QtWidgets.QApplication.clipboard().text().strip()
+        if clip:
+            existing = self.input_edit.toPlainText().strip()
+            self.input_edit.setPlainText(f"{existing}\n{clip}".strip() if existing else clip)
+
+    def raw_text(self) -> str:
+        return self.input_edit.toPlainText().strip()
+
+
+class CustomizePackDialog(QtWidgets.QDialog):
+    """Customize pack name/notes, save locally, copy Discord WSYNC1 code, or export .syncpack."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        data_dir: Path,
+        pack: CustomModpack,
+        checked_items: list[WorkshopItem] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.data_dir = Path(data_dir)
+        self.base_pack = pack
+        self.checked_items = (
+            list(checked_items) if checked_items is not None else list(pack.items)
+        )
+        self.saved_pack: CustomModpack | None = None
+        self.did_save = False
+
+        self.setWindowTitle("Customize & Share Modpack")
+        self.resize(620, 430)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hdr = QtWidgets.QLabel("Customize & Share Modpack")
+        hdr.setObjectName("BigTitle")
+        layout.addWidget(hdr)
+
+        sub = QtWidgets.QLabel(
+            "Rename your pack, save it to your local Packs menu, or send a compact Discord Share Code "
+            "or .syncpack file to friends so everyone downloads the exact same mods."
+        )
+        sub.setObjectName("MutedSub")
+        sub.setWordWrap(True)
+        layout.addWidget(sub)
+
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+
+        self.title_edit = QtWidgets.QLineEdit(pack.title)
+        self.title_edit.setObjectName("DarkInput")
+        self.title_edit.setPlaceholderText("My Custom Server Modpack")
+        self.title_edit.textChanged.connect(self._update_preview)
+        form.addRow("Pack Name:", self.title_edit)
+
+        self.author_edit = QtWidgets.QLineEdit(pack.author)
+        self.author_edit.setObjectName("DarkInput")
+        self.author_edit.setPlaceholderText("Optional host or creator name")
+        self.author_edit.textChanged.connect(self._update_preview)
+        form.addRow("Creator / Host:", self.author_edit)
+
+        self.notes_edit = QtWidgets.QLineEdit(pack.notes)
+        self.notes_edit.setObjectName("DarkInput")
+        self.notes_edit.setPlaceholderText("Optional note (e.g. 'Build 42 co-op, load order included')")
+        self.notes_edit.textChanged.connect(self._update_preview)
+        form.addRow("Notes:", self.notes_edit)
+        layout.addLayout(form)
+
+        total_cnt = len(pack.items)
+        checked_cnt = len(self.checked_items)
+        self.checked_only_chk = QtWidgets.QCheckBox(
+            f"Include only checked mods ({checked_cnt} of {total_cnt})"
+        )
+        self.checked_only_chk.setObjectName("DarkCheck")
+        self.checked_only_chk.setChecked(0 < checked_cnt < total_cnt)
+        self.checked_only_chk.setEnabled(0 < checked_cnt < total_cnt)
+        self.checked_only_chk.toggled.connect(self._update_preview)
+        layout.addWidget(self.checked_only_chk)
+
+        self.preview_pill = QtWidgets.QLabel("")
+        self.preview_pill.setObjectName("InfoBadge")
+        layout.addWidget(self.preview_pill)
+
+        code_row = QtWidgets.QHBoxLayout()
+        code_row.setSpacing(8)
+        code_lbl = QtWidgets.QLabel("Discord Share Code:")
+        code_lbl.setObjectName("MutedSub")
+        code_row.addWidget(code_lbl)
+        self.code_preview = QtWidgets.QLineEdit()
+        self.code_preview.setObjectName("DarkInput")
+        self.code_preview.setReadOnly(True)
+        code_row.addWidget(self.code_preview, stretch=1)
+        layout.addLayout(code_row)
+
+        self.status_lbl = QtWidgets.QLabel("")
+        self.status_lbl.setObjectName("MutedSub")
+        layout.addWidget(self.status_lbl)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+
+        self.save_btn = QtWidgets.QPushButton("Save to My Packs")
+        self.save_btn.setObjectName("PrimaryBtn")
+        self.save_btn.clicked.connect(self._on_save_clicked)
+        btns.addWidget(self.save_btn)
+
+        self.copy_code_btn = QtWidgets.QPushButton("Copy Discord Share Code")
+        self.copy_code_btn.setObjectName("SecondaryBtn")
+        self.copy_code_btn.clicked.connect(self._on_copy_code_clicked)
+        btns.addWidget(self.copy_code_btn)
+
+        self.export_file_btn = QtWidgets.QPushButton("Export .syncpack File")
+        self.export_file_btn.setObjectName("SecondaryBtn")
+        self.export_file_btn.clicked.connect(self._on_export_file_clicked)
+        btns.addWidget(self.export_file_btn)
+
+        btns.addStretch(1)
+
+        close_btn = QtWidgets.QPushButton("Done")
+        close_btn.setObjectName("SecondaryBtn")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        layout.addLayout(btns)
+
+        self._update_preview()
+
+    def build_pack(self) -> CustomModpack:
+        use_checked = self.checked_only_chk.isChecked() and bool(self.checked_items)
+        items = list(self.checked_items if use_checked else self.base_pack.items)
+        title = self.title_edit.text().strip() or self.base_pack.title or "Custom Modpack"
+        pack_id = self.base_pack.pack_id or make_pack_id(title)
+        return CustomModpack(
+            pack_id=pack_id,
+            title=title,
+            app_id=self.base_pack.app_id,
+            author=self.author_edit.text().strip(),
+            notes=self.notes_edit.text().strip(),
+            source_id=self.base_pack.source_id,
+            updated_at=self.base_pack.updated_at,
+            items=items,
+        )
+
+    def _update_preview(self) -> None:
+        pack = self.build_pack()
+        count = len(pack.items)
+        if count == 0:
+            self.code_preview.setText("")
+            self.preview_pill.setText("0 mods selected — check at least 1 mod to share")
+            self.copy_code_btn.setEnabled(False)
+            self.export_file_btn.setEnabled(False)
+            return
+        code = encode_share_code(
+            pack.title,
+            pack.app_id,
+            [it.item_id for it in pack.items],
+            author=pack.author,
+            notes=pack.notes,
+            source_id=pack.source_id,
+        )
+        self.code_preview.setText(code)
+        self.code_preview.setCursorPosition(0)
+        self.preview_pill.setText(
+            f"{count} mods  ·  App {pack.app_id or 'Unknown'}  ·  "
+            f"Discord Code: {len(code)} chars (ready to paste anywhere)"
+        )
+        self.copy_code_btn.setEnabled(True)
+        self.export_file_btn.setEnabled(True)
+
+    def _on_save_clicked(self) -> None:
+        pack = self.build_pack()
+        if not pack.items:
+            QtWidgets.QMessageBox.information(
+                self, "Empty Pack", "Add or check at least 1 mod before saving."
+            )
+            return
+        save_custom_pack(self.data_dir, pack)
+        self.saved_pack = pack
+        self.did_save = True
+        self.status_lbl.setText(f"Saved '{pack.title}' ({len(pack.items)} mods) to Packs ▾")
+
+    def _on_copy_code_clicked(self) -> None:
+        code = self.code_preview.text().strip()
+        if not code:
+            return
+        QtWidgets.QApplication.clipboard().setText(code)
+        self.status_lbl.setText(
+            f"Copied Discord Share Code ({len(code)} chars) — friends can paste it directly into WorkshopSync!"
+        )
+
+    def _on_export_file_clicked(self) -> None:
+        pack = self.build_pack()
+        if not pack.items:
+            return
+        safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in pack.title).strip()
+        default_file = str(Path.home() / "Downloads" / f"{safe_name or 'modpack'}.syncpack")
+        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export WorkshopSync Modpack",
+            default_file,
+            "WorkshopSync Pack (*.syncpack);;JSON Files (*.json)",
+        )
+        if not chosen:
+            return
+        if not chosen.lower().endswith(".syncpack"):
+            chosen += ".syncpack"
+        out = export_syncpack(pack, Path(chosen))
+        self.status_lbl.setText(f"Exported {out.name} ({len(pack.items)} mods)")
+
+
+class UpdateDialog(QtWidgets.QDialog):
+    """Dark modal dialog displaying a newer WorkshopSync GitHub release and 1-click updater."""
+
+    _prog_sig = QtCore.Signal(int, int)
+    _done_sig = QtCore.Signal(str)
+    _err_sig = QtCore.Signal(str)
+
+    def __init__(self, parent: QtWidgets.QWidget, info: UpdateInfo) -> None:
+        super().__init__(parent)
+        self.info = info
+        self._is_downloading = False
+        self._cancel_flag = False
+        self._prog_sig.connect(self._on_prog)
+        self._done_sig.connect(self._on_done)
+        self._err_sig.connect(self._on_err)
+
+        self.setWindowTitle(f"WorkshopSync Update Available — v{info.latest_version}")
+        self.resize(560, 390)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hdr = QtWidgets.QLabel(f"Update Ready: v{info.current_version} → v{info.latest_version}")
+        hdr.setObjectName("BigTitle")
+        layout.addWidget(hdr)
+
+        meta_parts = [info.release_name or f"v{info.latest_version}"]
+        if info.asset_name and info.asset_size > 0:
+            meta_parts.append(f"{info.asset_name} ({format_bytes(info.asset_size)})")
+        sub = QtWidgets.QLabel(" · ".join(meta_parts))
+        sub.setObjectName("InfoBadge")
+        layout.addWidget(sub)
+
+        self.notes_edit = QtWidgets.QPlainTextEdit()
+        self.notes_edit.setObjectName("LogConsole")
+        self.notes_edit.setReadOnly(True)
+        self.notes_edit.setPlainText(
+            info.release_notes or "New WorkshopSync release is available on GitHub."
+        )
+        layout.addWidget(self.notes_edit, stretch=1)
+
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setObjectName("SlimProgress")
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.status_lbl = QtWidgets.QLabel(
+            "Ready to update."
+            if info.asset_url
+            else "Open GitHub Releases to download the latest build."
+        )
+        self.status_lbl.setObjectName("MutedSub")
+        layout.addWidget(self.status_lbl)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+
+        self.install_btn: QtWidgets.QPushButton | None = None
+        if is_frozen_exe() and info.asset_url.lower().endswith(".exe"):
+            self.install_btn = QtWidgets.QPushButton("Download && Install Update")
+            self.install_btn.setObjectName("PrimaryBtn")
+            self.install_btn.clicked.connect(self._on_download_install_exe)
+            btns.addWidget(self.install_btn)
+        elif (APP_DIR / ".git").exists():
+            self.install_btn = QtWidgets.QPushButton("Update via Git Pull")
+            self.install_btn.setObjectName("PrimaryBtn")
+            self.install_btn.clicked.connect(self._on_git_pull_clicked)
+            btns.addWidget(self.install_btn)
+        elif info.asset_url:
+            self.install_btn = QtWidgets.QPushButton("Download Latest EXE")
+            self.install_btn.setObjectName("PrimaryBtn")
+            self.install_btn.clicked.connect(self._on_download_only_clicked)
+            btns.addWidget(self.install_btn)
+
+        gh_btn = QtWidgets.QPushButton("Open GitHub Release")
+        gh_btn.setObjectName("SecondaryBtn")
+        gh_btn.clicked.connect(lambda: webbrowser.open(info.html_url))
+        btns.addWidget(gh_btn)
+
+        btns.addStretch(1)
+        self.later_btn = QtWidgets.QPushButton("Later")
+        self.later_btn.setObjectName("SecondaryBtn")
+        self.later_btn.clicked.connect(self._on_later)
+        btns.addWidget(self.later_btn)
+        layout.addLayout(btns)
+
+    def _on_later(self) -> None:
+        self._cancel_flag = True
+        self.reject()
+
+    def _start_asset_download(self, dest_dir: Path, mode: str) -> None:
+        if self._is_downloading:
+            return
+        self._is_downloading = True
+        self._cancel_flag = False
+        if self.install_btn is not None:
+            self.install_btn.setEnabled(False)
+        self.status_lbl.setText(f"Downloading {self.info.asset_name}...")
+
+        def _worker() -> None:
+            try:
+                path = download_update_asset(
+                    self.info,
+                    dest_dir,
+                    progress_cb=lambda d, t: self._prog_sig.emit(d, t),
+                    cancel_check=lambda: self._cancel_flag,
+                )
+                self._done_sig.emit(f"{mode}|{path}")
+            except Exception as exc:
+                self._err_sig.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_download_install_exe(self) -> None:
+        self._start_asset_download(DATA_DIR / "updates", "self_update")
+
+    def _on_download_only_clicked(self) -> None:
+        self._start_asset_download(Path.home() / "Downloads", "download_only")
+
+    def _on_git_pull_clicked(self) -> None:
+        if self.install_btn is not None:
+            self.install_btn.setEnabled(False)
+        ok, out = run_git_pull_update(APP_DIR)
+        if self.install_btn is not None:
+            self.install_btn.setEnabled(True)
+        if ok:
+            self.progress_bar.setValue(1000)
+            self.status_lbl.setText("Source updated! Restart WorkshopSync to run the new version.")
+            QtWidgets.QMessageBox.information(
+                self,
+                "Source Updated",
+                f"{out}\n\nPlease restart WorkshopSync to launch the updated version.",
+            )
+            self.accept()
+        else:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Git Pull Failed",
+                f"Could not fast-forward via git pull:\n\n{out}",
+            )
+
+    @QtCore.Slot(int, int)
+    def _on_prog(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = max(0, min(1000, int((downloaded / total) * 1000)))
+            self.progress_bar.setValue(pct)
+            self.status_lbl.setText(
+                f"Downloading {self.info.asset_name}: {format_bytes(downloaded)} / {format_bytes(total)}"
+            )
+        else:
+            self.status_lbl.setText(f"Downloading {self.info.asset_name}: {format_bytes(downloaded)}")
+
+    @QtCore.Slot(str)
+    def _on_done(self, payload: str) -> None:
+        self._is_downloading = False
+        mode, path_str = payload.split("|", 1)
+        downloaded_path = Path(path_str)
+        self.progress_bar.setValue(1000)
+        if mode == "self_update":
+            self.status_lbl.setText("Applying update and restarting WorkshopSync...")
+            try:
+                launch_windows_self_update(
+                    new_exe=downloaded_path,
+                    target_exe=Path(sys.executable),
+                    script_dir=DATA_DIR / "updates",
+                    wait_pid=os.getpid(),
+                )
+                self.accept()
+                QtCore.QTimer.singleShot(150, QtWidgets.QApplication.quit)
+            except Exception as exc:
+                self._on_err(f"Could not launch updater script: {exc}")
+        else:
+            if self.install_btn is not None:
+                self.install_btn.setEnabled(True)
+            self.status_lbl.setText(f"Saved to {downloaded_path}")
+            if os.name == "nt" and downloaded_path.exists():
+                subprocess.Popen(["explorer", f"/select,{os.path.normpath(str(downloaded_path))}"])
+            self.accept()
+
+    @QtCore.Slot(str)
+    def _on_err(self, err: str) -> None:
+        self._is_downloading = False
+        if self.install_btn is not None:
+            self.install_btn.setEnabled(True)
+        self.status_lbl.setText(f"Update error: {err}")
+        if not self._cancel_flag:
+            QtWidgets.QMessageBox.warning(self, "Update Failed", err)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     """Dark Bento-dashboard GUI for Steam Workshop Downloader."""
 
@@ -825,11 +1313,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._batch_ranges: list[tuple[int, int]] = []
         self._custom_presets: dict[str, dict] = {}
         self._recent_collections: list[dict] = []
+        self._saved_packs: list[CustomModpack] = load_saved_packs(DATA_DIR)
+        self._active_pack_meta: dict[str, str] = {"pack_id": "", "author": "", "notes": ""}
+        self._pending_share_meta: dict[str, str] | None = None
         self._known_download_dirs: list[str] = []
         self._preset_ids: list[str] = []
         self._suggested_preset_path: Path | None = None
         self._suggested_preset_code: str = ""
         self._suggested_preset_layout: str = "clean_name"
+        self._latest_update: UpdateInfo | None = None
+        self._checking_updates: bool = False
         self._loading_settings = False
 
         self.runner = SteamCMDRunner(
@@ -849,6 +1342,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_breakdown()
         _apply_dark_titlebar(self)
 
+        if (
+            self.auto_update_chk.isChecked()
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and not os.environ.get("WORKSHOPSYNC_NO_UPDATE_CHECK")
+        ):
+            QtCore.QTimer.singleShot(1500, lambda: self._check_updates_async(manual=False))
+
     def _connect_signals(self) -> None:
         self.signals.status_changed.connect(self._on_status_changed)
         self.signals.log_received.connect(self._append_log)
@@ -856,8 +1356,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.signals.progress_changed.connect(self._on_progress_changed)
         self.signals.telemetry_received.connect(self._on_telemetry_received)
         self.signals.fetch_succeeded.connect(self._on_fetch_succeeded)
+        self.signals.append_succeeded.connect(self._on_append_succeeded)
         self.signals.download_finished.connect(self._on_download_finished)
         self.signals.worker_failed.connect(self._on_worker_failed)
+        self.signals.update_check_finished.connect(self._on_update_check_finished)
+        self.signals.update_check_failed.connect(self._on_update_check_failed)
 
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
         if event.mimeData().hasUrls() or event.mimeData().hasText():
@@ -865,12 +1368,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         mime = event.mimeData()
-        text = ""
+        if self._is_busy:
+            return
         if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local_path = Path(url.toLocalFile())
+                    if local_path.suffix.lower() == ".syncpack" and local_path.is_file():
+                        self._load_syncpack_file(local_path)
+                        return
             text = " ".join(u.toString() for u in mime.urls())
         elif mime.hasText():
             text = mime.text().strip()
-        if text and not self._is_busy:
+        else:
+            text = ""
+        if text:
             self.url_edit.setText(text.strip())
             self._on_fetch_clicked()
 
@@ -978,6 +1490,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_pill.setObjectName("StatusPillIdle")
         header.addWidget(self.status_pill)
 
+        self.update_pill_btn = QtWidgets.QPushButton("")
+        self.update_pill_btn.setObjectName("UpdatePillBtn")
+        self.update_pill_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.update_pill_btn.setToolTip("A new WorkshopSync update is available — click to install")
+        self.update_pill_btn.setVisible(False)
+        self.update_pill_btn.clicked.connect(self._on_open_update_dialog)
+        header.addWidget(self.update_pill_btn)
+
         self.layout_combo = QtWidgets.QComboBox()
         self.layout_combo.setObjectName("HeaderCombo")
         self.layout_combo.setToolTip("How downloaded mod folders are named & structured")
@@ -1013,6 +1533,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.footer_status_label.setObjectName("FooterMuted")
         footer.addWidget(self.footer_status_label)
         footer.addStretch(1)
+
+        self.version_btn = QtWidgets.QPushButton(f"v{APP_VERSION}")
+        self.version_btn.setObjectName("LinkBtn")
+        self.version_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.version_btn.setToolTip("Click to check for WorkshopSync updates")
+        self.version_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
+        footer.addWidget(self.version_btn)
+
+        sep_ver = QtWidgets.QLabel("·")
+        sep_ver.setObjectName("FooterMuted")
+        footer.addWidget(sep_ver)
 
         self.github_link_btn = QtWidgets.QPushButton("GitHub")
         self.github_link_btn.setObjectName("LinkBtn")
@@ -1056,7 +1587,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.url_edit.setObjectName("DarkInput")
         self.url_edit.setMinimumWidth(240)
         self.url_edit.setPlaceholderText(
-            "Paste or drop Steam Workshop collection/mod URL (e.g. https://steamcommunity.com/sharedfiles/filedetails/?id=3725160942)"
+            "Paste Steam Workshop URL, mod IDs, or WSYNC1:... share code (or drop a .syncpack file)"
         )
         self.url_edit.returnPressed.connect(self._on_fetch_clicked)
         row1.addWidget(self.url_edit, stretch=1)
@@ -1066,11 +1597,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.paste_btn.clicked.connect(self._on_paste_clicked)
         row1.addWidget(self.paste_btn)
 
-        self.recent_btn = QtWidgets.QPushButton("Recent ▾")
-        self.recent_btn.setObjectName("SecondaryBtn")
-        self.recent_btn.setToolTip("Reload previously fetched or downloaded collections")
-        self.recent_btn.clicked.connect(self._on_recent_clicked)
-        row1.addWidget(self.recent_btn)
+        self.packs_btn = QtWidgets.QPushButton("Packs ▾")
+        self.packs_btn.setObjectName("SecondaryBtn")
+        self.packs_btn.setToolTip(
+            "Open Saved Custom Packs, import a .syncpack file, or reload Recent Collections"
+        )
+        self.packs_btn.clicked.connect(self._on_packs_clicked)
+        row1.addWidget(self.packs_btn)
 
         self.fetch_btn = QtWidgets.QPushButton("Fetch Info")
         self.fetch_btn.setObjectName("SecondaryBtn")
@@ -1240,8 +1773,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.search_edit = QtWidgets.QLineEdit()
         self.search_edit.setObjectName("SearchInput")
-        self.search_edit.setPlaceholderText("Filter by mod name or ID...")
-        self.search_edit.setFixedWidth(210)
+        self.search_edit.setPlaceholderText("Filter mod or ID...")
+        self.search_edit.setFixedWidth(160)
         self.search_edit.textChanged.connect(self._apply_table_filter)
         table_hdr.addWidget(self.search_edit)
 
@@ -1260,13 +1793,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_updates_btn.clicked.connect(lambda: self._bulk_select("updates"))
         table_hdr.addWidget(self.sel_updates_btn)
 
+        self.add_mods_btn = QtWidgets.QPushButton("+ Add Mods")
+        self.add_mods_btn.setObjectName("GhostBtnSmall")
+        self.add_mods_btn.setToolTip(
+            "Add individual mods, collections, or share codes into the current pack"
+        )
+        self.add_mods_btn.clicked.connect(self._on_add_mods_clicked)
+        table_hdr.addWidget(self.add_mods_btn)
+
+        self.customize_share_btn = QtWidgets.QPushButton("Customize && Share")
+        self.customize_share_btn.setObjectName("GhostBtnSmall")
+        self.customize_share_btn.setToolTip(
+            "Rename pack, save locally, copy a WSYNC1 Discord Share Code, or export a .syncpack file"
+        )
+        self.customize_share_btn.clicked.connect(self._on_customize_share_clicked)
+        table_hdr.addWidget(self.customize_share_btn)
+
         self.export_list_btn = QtWidgets.QPushButton("Export List")
         self.export_list_btn.setObjectName("GhostBtnSmall")
         self.export_list_btn.setToolTip("Copy mod names & WorkshopItems=... IDs to clipboard")
         self.export_list_btn.clicked.connect(self._on_export_list)
         table_hdr.addWidget(self.export_list_btn)
 
-        self.verify_sync_btn = QtWidgets.QPushButton("🔍 Verify && Sync")
+        self.verify_sync_btn = QtWidgets.QPushButton("Verify && Sync")
         self.verify_sync_btn.setObjectName("GhostBtnSmall")
         self.verify_sync_btn.setToolTip(
             "Check which mods are missing/failed/outdated & generate a Mate Sync Code"
@@ -1525,6 +2074,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.auto_setup_chk.toggled.connect(self._save_settings)
         eng_layout.addRow(self.auto_setup_chk)
 
+        self.auto_update_chk = QtWidgets.QCheckBox(
+            "Automatically check for WorkshopSync updates on launch"
+        )
+        self.auto_update_chk.setObjectName("DarkCheck")
+        self.auto_update_chk.setChecked(True)
+        self.auto_update_chk.toggled.connect(self._save_settings)
+        eng_layout.addRow(self.auto_update_chk)
+
         self.steam_api_key_edit = QtWidgets.QLineEdit()
         self.steam_api_key_edit.setObjectName("DarkInput")
         self.steam_api_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
@@ -1589,7 +2146,9 @@ class MainWindow(QtWidgets.QMainWindow):
         about_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px; background: transparent;")
         support_layout.addWidget(about_lbl)
 
-        self.steamcmd_path_label = QtWidgets.QLabel(f"SteamCMD Location: {STEAMCMD_DIR}")
+        self.steamcmd_path_label = QtWidgets.QLabel(
+            f"Version: v{APP_VERSION}  ·  SteamCMD Location: {STEAMCMD_DIR}"
+        )
         self.steamcmd_path_label.setObjectName("MetricSub")
         support_layout.addWidget(self.steamcmd_path_label)
 
@@ -1598,6 +2157,11 @@ class MainWindow(QtWidgets.QMainWindow):
         coffee_btn.setObjectName("SupportBtn")
         coffee_btn.clicked.connect(lambda: webbrowser.open(BUY_ME_A_COFFEE_URL))
         diag_btns.addWidget(coffee_btn)
+
+        self.check_update_btn = QtWidgets.QPushButton("Check for Updates")
+        self.check_update_btn.setObjectName("SecondaryBtn")
+        self.check_update_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
+        diag_btns.addWidget(self.check_update_btn)
 
         gh_btn = QtWidgets.QPushButton("GitHub Repository")
         gh_btn.setObjectName("SecondaryBtn")
@@ -1946,6 +2510,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 background-color: rgba(52, 211, 153, 0.26);
                 color: #a7f3d0;
             }
+            QPushButton#UpdatePillBtn {
+                background-color: rgba(56, 189, 248, 0.16);
+                color: #7dd3fc;
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-radius: 12px;
+                padding: 4px 12px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            QPushButton#UpdatePillBtn:hover {
+                background-color: rgba(56, 189, 248, 0.28);
+                color: #bae6fd;
+            }
             QPushButton#GhostBtnSmall {
                 background-color: #182233;
                 color: #94a3b8;
@@ -2088,6 +2665,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.sound_chk.setChecked(data["play_sound"])
             if isinstance(data.get("auto_setup_game"), bool):
                 self.auto_setup_chk.setChecked(data["auto_setup_game"])
+            if isinstance(data.get("auto_check_updates"), bool):
+                self.auto_update_chk.setChecked(data["auto_check_updates"])
             if isinstance(data.get("steam_api_key"), str):
                 self.steam_api_key_edit.setText(data["steam_api_key"].strip())
             if isinstance(data.get("last_url"), str):
@@ -2122,6 +2701,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "max_retries": int(self.retries_spin.value()),
             "play_sound": bool(self.sound_chk.isChecked()),
             "auto_setup_game": bool(self.auto_setup_chk.isChecked()),
+            "auto_check_updates": bool(self.auto_update_chk.isChecked()),
             "steam_api_key": self.steam_api_key_edit.text().strip(),
             "last_url": self.url_edit.text().strip(),
             "custom_presets": self._custom_presets,
@@ -2250,7 +2830,7 @@ class MainWindow(QtWidgets.QMainWindow):
         idle = not self._is_busy
         self.url_edit.setEnabled(idle)
         self.paste_btn.setEnabled(idle)
-        self.recent_btn.setEnabled(idle)
+        self.packs_btn.setEnabled(idle)
         self.fetch_btn.setEnabled(idle)
         self.preset_combo.setEnabled(idle)
         self.dest_edit.setEnabled(idle)
@@ -2273,6 +2853,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_all_btn.setEnabled(idle)
         self.sel_none_btn.setEnabled(idle)
         self.sel_updates_btn.setEnabled(idle)
+        self.add_mods_btn.setEnabled(idle)
+        has_items = self._current_result is not None and bool(self._current_result.items)
+        self.customize_share_btn.setEnabled(idle and has_items)
         self.verify_sync_btn.setEnabled(idle and self._current_result is not None)
         self._update_download_button_label()
 
@@ -2400,6 +2983,15 @@ class MainWindow(QtWidgets.QMainWindow):
         act_dl_one = menu.addAction("Download / Update This Mod")
         act_dl_one.setEnabled(not self._is_busy)
         menu.addSeparator()
+        act_move_up = menu.addAction("Move Up in Pack")
+        act_move_up.setEnabled(not self._is_busy and row > 0)
+        act_move_down = menu.addAction("Move Down in Pack")
+        act_move_down.setEnabled(
+            not self._is_busy and row < (len(self._current_result.items) - 1)
+        )
+        act_remove = menu.addAction("Remove from Pack")
+        act_remove.setEnabled(not self._is_busy)
+        menu.addSeparator()
         act_steam = menu.addAction("Open on Steam Workshop")
         act_copy_id = menu.addAction("Copy Workshop ID")
         act_copy_url = menu.addAction("Copy Workshop URL")
@@ -2418,6 +3010,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 retry_only=False,
                 explicit_items=[item_obj],
             )
+        elif chosen == act_move_up:
+            self._move_item_in_pack(item_id, -1)
+        elif chosen == act_move_down:
+            self._move_item_in_pack(item_id, 1)
+        elif chosen == act_remove:
+            self._remove_item_from_pack(item_id)
         elif chosen == act_steam:
             webbrowser.open(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
         elif chosen == act_copy_id:
@@ -2503,11 +3101,35 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Copied {len(self._current_result.items)} mod IDs & config lines to clipboard."
         )
 
+    def _resolve_any_input(
+        self, raw_input: str, progress_cb=None, api_key: str = ""
+    ) -> tuple[CollectionResult, dict[str, str]]:
+        """Resolve a Steam Workshop URL/ID, multi-line IDs, or WSYNC1 share code."""
+        if is_share_code(raw_input):
+            decoded = decode_share_code(raw_input)
+            res = resolve_share_code_data(
+                decoded,
+                progress_cb=progress_cb,
+                api_key=api_key,
+            )
+            meta = {
+                "pack_id": make_pack_id(res.title),
+                "author": str(decoded.get("by") or ""),
+                "notes": str(decoded.get("note") or ""),
+            }
+            return res, meta
+        res = resolve_input(
+            raw_input,
+            progress_cb=progress_cb,
+            api_key=api_key,
+        )
+        return res, {"pack_id": "", "author": "", "notes": ""}
+
     def _on_fetch_clicked(self) -> None:
         raw_input = self.url_edit.text().strip()
         if not raw_input:
             QtWidgets.QMessageBox.information(
-                self, "Missing Link", "Paste a Steam Workshop collection or mod link first."
+                self, "Missing Link", "Paste a Steam Workshop collection, mod link, or WSYNC1 code first."
             )
             return
         if self._is_busy:
@@ -2517,18 +3139,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self._is_busy = True
         self._failed_ids = []
         self._set_status_pill("Fetching...", "active")
-        self.footer_status_label.setText("Fetching collection details from Steam...")
+        self.footer_status_label.setText(
+            "Resolving shared modpack..."
+            if is_share_code(raw_input)
+            else "Fetching collection details from Steam..."
+        )
         self._refresh_controls()
 
         api_key = self.steam_api_key_edit.text().strip()
 
         def _worker() -> None:
             try:
-                res = resolve_input(
+                res, meta = self._resolve_any_input(
                     raw_input,
                     progress_cb=self.signals.status_changed.emit,
                     api_key=api_key,
                 )
+                self._pending_share_meta = meta
                 self.signals.fetch_succeeded.emit(raw_input, res, True)
             except Exception as exc:
                 self.signals.worker_failed.emit(str(exc))
@@ -2537,12 +3164,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_download_clicked(self) -> None:
         raw_input = self.url_edit.text().strip()
+        dest_text = self.dest_edit.text().strip()
+        if not raw_input and self._current_result and self._current_result.items:
+            raw_input = self._loaded_url_key or self._current_result.source_id
         if not raw_input:
             QtWidgets.QMessageBox.information(
-                self, "Missing Link", "Paste a Steam Workshop collection or mod link first."
+                self, "Missing Link", "Paste a Steam Workshop collection, mod link, or WSYNC1 code first."
             )
             return
-        dest_text = self.dest_edit.text().strip()
         if not dest_text:
             QtWidgets.QMessageBox.information(
                 self, "Missing Folder", "Choose a destination folder for your mods."
@@ -2552,7 +3181,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         explicit_items: list[WorkshopItem] | None = None
-        if self._current_result and self._loaded_url_key == raw_input:
+        if self._current_result and (
+            self._loaded_url_key == raw_input or self._current_result.source_id == raw_input
+        ):
             selected_ids = set(self._selected_item_ids())
             if not selected_ids:
                 QtWidgets.QMessageBox.information(
@@ -2616,8 +3247,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_controls()
 
         existing_result = self._current_result
-        needs_resolve = not retry_only and explicit_items is None and (
-            existing_result is None or self._loaded_url_key != raw_input
+        needs_resolve = (
+            not retry_only
+            and explicit_items is None
+            and (
+                existing_result is None
+                or (
+                    self._loaded_url_key != raw_input
+                    and existing_result.source_id != raw_input
+                )
+            )
         )
         retry_ids = set(self._failed_ids)
         api_key = self.steam_api_key_edit.text().strip()
@@ -2626,11 +3265,12 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 result = existing_result
                 if needs_resolve or result is None:
-                    result = resolve_input(
+                    result, meta = self._resolve_any_input(
                         raw_input,
                         progress_cb=self.signals.status_changed.emit,
                         api_key=api_key,
                     )
+                    self._pending_share_meta = meta
                     self.signals.fetch_succeeded.emit(raw_input, result, False)
 
                 if explicit_items is not None:
@@ -3093,11 +3733,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._known_download_dirs = self._known_download_dirs[:25]
 
     def _record_collection(self, raw_input: str, result: CollectionResult, dest_dir: str) -> None:
-        url = (
-            raw_input.strip()
-            if "steamcommunity.com" in raw_input
-            else f"https://steamcommunity.com/sharedfiles/filedetails/?id={result.source_id}"
-        )
+        clean_raw = (raw_input or "").strip()
+        if is_share_code(clean_raw) or clean_raw.startswith("pack:") or clean_raw.startswith("file:"):
+            url = clean_raw
+        elif "steamcommunity.com" in clean_raw:
+            url = clean_raw
+        else:
+            url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={result.source_id}"
         entry = {
             "source_id": result.source_id,
             "url": url,
@@ -3117,7 +3759,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._record_known_dir(dest_dir)
         self._save_settings()
 
-    def _on_recent_clicked(self) -> None:
+    def _on_packs_clicked(self) -> None:
+        self._saved_packs = load_saved_packs(DATA_DIR)
         menu = QtWidgets.QMenu(self)
         menu.setStyleSheet(
             "QMenu { background-color: #131a26; color: #f1f5f9; border: 1px solid #26354d; padding: 4px; }"
@@ -3125,8 +3768,36 @@ class MainWindow(QtWidgets.QMainWindow):
             "QMenu::item:selected { background-color: #1e3a5f; }"
             "QMenu::item:disabled { color: #64748b; }"
         )
+
+        hdr_saved = menu.addAction("SAVED CUSTOM PACKS")
+        hdr_saved.setEnabled(False)
+        if not self._saved_packs:
+            none_saved = menu.addAction("  (None yet — click Customize & Share)")
+            none_saved.setEnabled(False)
+        else:
+            for pack in self._saved_packs:
+                act = menu.addAction(
+                    f"★  {pack.title}  ({len(pack.items)} mods · App {pack.app_id or '?'})"
+                )
+                act.setData(("load_pack", pack.pack_id))
+
+            del_sub = menu.addMenu("Delete a Saved Pack")
+            del_sub.setStyleSheet(menu.styleSheet())
+            for pack in self._saved_packs:
+                d_act = del_sub.addAction(f"Delete '{pack.title}'")
+                d_act.setData(("delete_pack", pack.pack_id))
+
+        menu.addSeparator()
+        act_import = menu.addAction("Import .syncpack File...")
+        act_import.setData(("import_syncpack", ""))
+        act_blank = menu.addAction("New Custom Pack from Links...")
+        act_blank.setData(("new_blank", ""))
+
+        menu.addSeparator()
+        hdr_recent = menu.addAction("RECENT COLLECTIONS")
+        hdr_recent.setEnabled(False)
         if not self._recent_collections:
-            empty_act = menu.addAction("No recent collections yet")
+            empty_act = menu.addAction("  (No recent collections yet)")
             empty_act.setEnabled(False)
         else:
             for rec in self._recent_collections:
@@ -3134,14 +3805,299 @@ class MainWindow(QtWidgets.QMainWindow):
                 cnt = rec.get("item_count", 0)
                 aid = rec.get("app_id", "")
                 act = menu.addAction(f"{title}  ({cnt} mods · App {aid})")
-                act.setData(rec)
+                act.setData(("recent", rec))
+
         chosen = menu.exec(
-            self.recent_btn.mapToGlobal(QtCore.QPoint(0, self.recent_btn.height()))
+            self.packs_btn.mapToGlobal(QtCore.QPoint(0, self.packs_btn.height()))
         )
-        if chosen is not None and chosen.data():
-            rec = chosen.data()
+        if chosen is None or not chosen.data():
+            return
+        kind, payload = chosen.data()
+        if kind == "load_pack":
+            match = next((p for p in self._saved_packs if p.pack_id == payload), None)
+            if match is not None:
+                self._load_custom_pack_result(match, f"pack:{match.pack_id}")
+        elif kind == "delete_pack":
+            self._saved_packs = delete_saved_pack(DATA_DIR, payload)
+            self.footer_status_label.setText("Removed saved custom pack.")
+        elif kind == "import_syncpack":
+            chosen_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self,
+                "Import WorkshopSync .syncpack File",
+                str(Path.home() / "Downloads"),
+                "WorkshopSync Pack (*.syncpack);;JSON Files (*.json)",
+            )
+            if chosen_path:
+                self._load_syncpack_file(Path(chosen_path))
+        elif kind == "new_blank":
+            self._on_add_mods_clicked(start_fresh=True)
+        elif kind == "recent":
+            rec = payload
             self.url_edit.setText(str(rec.get("url") or rec.get("source_id") or ""))
             self._on_fetch_clicked()
+
+    def _load_syncpack_file(self, path: Path) -> None:
+        try:
+            pack = import_syncpack(path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid .syncpack File", str(exc))
+            return
+        self._load_custom_pack_result(pack, f"file:{path}")
+
+    def _load_custom_pack_result(self, pack: CustomModpack, source_key: str) -> None:
+        res = pack.to_collection_result()
+        self._loaded_url_key = source_key
+        self._active_pack_meta = {
+            "pack_id": pack.pack_id,
+            "author": pack.author,
+            "notes": pack.notes,
+        }
+        if pack.source_id and pack.source_id.isdigit():
+            self.url_edit.setText(
+                f"https://steamcommunity.com/sharedfiles/filedetails/?id={pack.source_id}"
+            )
+        else:
+            self.url_edit.setText(
+                encode_share_code(
+                    pack.title,
+                    pack.app_id,
+                    [it.item_id for it in pack.items],
+                    author=pack.author,
+                    notes=pack.notes,
+                    source_id=pack.source_id,
+                )
+                if pack.items
+                else ""
+            )
+        self._loaded_url_key = self.url_edit.text().strip() or source_key
+        self._populate_table(res)
+        auto_msg = self._try_auto_configure_game(res.app_id)
+        self._refresh_local_statuses()
+        self._update_suggested_preset_banner()
+        self._set_status_pill("Ready", "done")
+        self.footer_status_label.setText(
+            auto_msg or f"Loaded pack '{pack.title}' ({len(res.items)} mods)."
+        )
+        self._refresh_controls()
+
+    def _sync_table_rows_with_current_result(
+        self, checked_ids: set[str] | None = None
+    ) -> None:
+        """Rebuild table cells & index maps cleanly after reordering, adding, or removing mods."""
+        if not self._current_result:
+            return
+        if checked_ids is None:
+            checked_ids = set(self._selected_item_ids())
+
+        res = self._current_result
+        self._items_by_id = {it.item_id: it for it in res.items}
+        self._row_by_id = {}
+
+        self.mods_table.blockSignals(True)
+        self.mods_table.setUpdatesEnabled(False)
+        self.mods_table.setRowCount(len(res.items))
+        for row, item in enumerate(res.items):
+            self._row_by_id[item.item_id] = row
+
+            c0 = QtWidgets.QTableWidgetItem()
+            c0.setFlags(
+                QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsEnabled
+                | QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            c0.setCheckState(
+                QtCore.Qt.CheckState.Checked
+                if item.item_id in checked_ids
+                else QtCore.Qt.CheckState.Unchecked
+            )
+
+            c1 = QtWidgets.QTableWidgetItem(str(row + 1))
+            c1.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            c2 = QtWidgets.QTableWidgetItem(item.item_id)
+
+            display_name = clean_mod_title(item.title) or item.title
+            if item.is_dependency:
+                display_name = f"{display_name} [Dep]"
+            c3 = QtWidgets.QTableWidgetItem(display_name)
+            if display_name != item.title:
+                c3.setToolTip(f"Original Steam title: {item.title}")
+
+            c4 = QtWidgets.QTableWidgetItem(format_bytes(item.file_size))
+            c4.setTextAlignment(
+                QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+            )
+            c5 = QtWidgets.QTableWidgetItem(item.status)
+            c5.setForeground(QtGui.QColor(self._color_for_status(item.status)))
+            c6 = QtWidgets.QTableWidgetItem("📂")
+            c6.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            c6.setToolTip("Open file location in Explorer")
+
+            self.mods_table.setItem(row, 0, c0)
+            self.mods_table.setItem(row, 1, c1)
+            self.mods_table.setItem(row, 2, c2)
+            self.mods_table.setItem(row, 3, c3)
+            self.mods_table.setItem(row, 4, c4)
+            self.mods_table.setItem(row, 5, c5)
+            self.mods_table.setItem(row, 6, c6)
+        self.mods_table.setUpdatesEnabled(True)
+        self.mods_table.blockSignals(False)
+
+        self.setWindowTitle(f"{res.title} — WorkshopSync — {WATERMARK_TEXT}")
+        self.active_collection_label.setText(f"Collection: {res.title} ({res.source_id})")
+        self.prog_sub_label.setText(f"mods ready · {res.title}")
+        self._update_collection_banner()
+        self._recompute_batch_bars()
+        self._apply_table_filter()
+        self._refresh_breakdown()
+        self._refresh_controls()
+
+    def _move_item_in_pack(self, item_id: str, delta: int) -> None:
+        if not self._current_result or self._is_busy:
+            return
+        items = self._current_result.items
+        idx = next((i for i, it in enumerate(items) if it.item_id == item_id), -1)
+        new_idx = idx + delta
+        if idx < 0 or not (0 <= new_idx < len(items)):
+            return
+        checked_ids = set(self._selected_item_ids())
+        items[idx], items[new_idx] = items[new_idx], items[idx]
+        self._sync_table_rows_with_current_result(checked_ids)
+        self.mods_table.selectRow(new_idx)
+        self.footer_status_label.setText(
+            f"Moved '{clean_mod_title(items[new_idx].title)}' to #{new_idx + 1}."
+        )
+
+    def _remove_item_from_pack(self, item_id: str) -> None:
+        if not self._current_result or self._is_busy:
+            return
+        checked_ids = set(self._selected_item_ids())
+        checked_ids.discard(item_id)
+        removed = self._items_by_id.get(item_id)
+        self._current_result.items = [
+            it for it in self._current_result.items if it.item_id != item_id
+        ]
+        self._failed_ids = [fid for fid in self._failed_ids if fid != item_id]
+        self._sync_table_rows_with_current_result(checked_ids)
+        self._refresh_local_statuses()
+        label = clean_mod_title(removed.title) if removed else item_id
+        self.footer_status_label.setText(
+            f"Removed '{label}' from pack ({len(self._current_result.items)} left)."
+        )
+
+    def _on_add_mods_clicked(self, start_fresh: bool = False) -> None:
+        if self._is_busy:
+            return
+        title = (
+            "New Custom Pack"
+            if (start_fresh or not self._current_result)
+            else self._current_result.title
+        )
+        dlg = AddModsDialog(self, title)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        raw_add = dlg.raw_text()
+        if not raw_add:
+            return
+
+        if start_fresh:
+            self._current_result = None
+            self._items_by_id = {}
+            self._row_by_id = {}
+            self._active_pack_meta = {"pack_id": "", "author": "", "notes": ""}
+
+        self._is_busy = True
+        self._set_status_pill("Adding...", "active")
+        self.footer_status_label.setText("Resolving mods to add to your pack...")
+        self._refresh_controls()
+        api_key = self.steam_api_key_edit.text().strip()
+
+        def _worker() -> None:
+            try:
+                res, _meta = self._resolve_any_input(
+                    raw_add,
+                    progress_cb=self.signals.status_changed.emit,
+                    api_key=api_key,
+                )
+                self.signals.append_succeeded.emit(res)
+            except Exception as exc:
+                self.signals.worker_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _on_append_succeeded(self, incoming: CollectionResult) -> None:
+        self._is_busy = False
+        if self._current_result is None:
+            self._loaded_url_key = incoming.source_id
+            self._populate_table(incoming)
+            auto_msg = self._try_auto_configure_game(incoming.app_id)
+            self._refresh_local_statuses()
+            self._update_suggested_preset_banner()
+            self._set_status_pill("Ready", "done")
+            self.footer_status_label.setText(
+                auto_msg or f"Created pack with {len(incoming.items)} mod(s)."
+            )
+            self._refresh_controls()
+            return
+
+        checked_ids = set(self._selected_item_ids())
+        existing_ids = {it.item_id for it in self._current_result.items}
+        added_count = 0
+        skipped_dups = 0
+        for item in incoming.items:
+            if item.item_id in existing_ids:
+                skipped_dups += 1
+                continue
+            existing_ids.add(item.item_id)
+            self._current_result.items.append(item)
+            checked_ids.add(item.item_id)
+            added_count += 1
+        if added_count > 0:
+            self._current_result.is_collection = True
+            self._sync_table_rows_with_current_result(checked_ids)
+            self._refresh_local_statuses()
+        self._set_status_pill("Ready", "done")
+        dup_note = f" ({skipped_dups} already in pack)" if skipped_dups else ""
+        self.footer_status_label.setText(
+            f"Added {added_count} mod(s) to '{self._current_result.title}'{dup_note}."
+        )
+        self._refresh_controls()
+
+    def _on_customize_share_clicked(self) -> None:
+        if not self._current_result or not self._current_result.items or self._is_busy:
+            return
+        res = self._current_result
+        checked_set = set(self._selected_item_ids())
+        checked_items = [it for it in res.items if it.item_id in checked_set]
+        pack = CustomModpack(
+            pack_id=self._active_pack_meta.get("pack_id") or "",
+            title=res.title,
+            app_id=res.app_id,
+            author=self._active_pack_meta.get("author") or "",
+            notes=self._active_pack_meta.get("notes") or "",
+            source_id=res.source_id,
+            items=list(res.items),
+        )
+        dlg = CustomizePackDialog(self, DATA_DIR, pack, checked_items=checked_items)
+        dlg.exec()
+
+        edited = dlg.saved_pack or dlg.build_pack()
+        if edited.title and edited.title != res.title:
+            res.title = edited.title
+            self.setWindowTitle(f"{res.title} — WorkshopSync — {WATERMARK_TEXT}")
+            self.active_collection_label.setText(f"Collection: {res.title} ({res.source_id})")
+            self.prog_sub_label.setText(f"mods ready · {res.title}")
+            self._update_collection_banner()
+        self._active_pack_meta = {
+            "pack_id": edited.pack_id,
+            "author": edited.author,
+            "notes": edited.notes,
+        }
+        if dlg.did_save:
+            self._saved_packs = load_saved_packs(DATA_DIR)
+            self.footer_status_label.setText(
+                f"Saved '{edited.title}' to Packs ▾ ({len(edited.items)} mods)."
+            )
 
     def _on_fix_folder_clicked(self) -> None:
         if self._is_busy:
@@ -3190,6 +4146,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self, raw_input: str, result: CollectionResult, standalone: bool
     ) -> None:
         self._loaded_url_key = raw_input
+        self._active_pack_meta = (
+            dict(self._pending_share_meta)
+            if self._pending_share_meta
+            else {"pack_id": "", "author": "", "notes": ""}
+        )
+        self._pending_share_meta = None
         self._record_known_dir(self.dest_edit.text().strip())
         self._populate_table(result)
         auto_msg = self._try_auto_configure_game(result.app_id)
@@ -3314,6 +4276,71 @@ class MainWindow(QtWidgets.QMainWindow):
         self.footer_status_label.setText(f"Error: {error_msg}")
         self._refresh_controls()
         QtWidgets.QMessageBox.critical(self, "Error", error_msg)
+
+    def _check_updates_async(self, manual: bool = False) -> None:
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        if manual:
+            self.footer_status_label.setText("Checking GitHub Releases for WorkshopSync updates...")
+
+        def _worker() -> None:
+            try:
+                info = check_for_update(current_version=APP_VERSION)
+                self.signals.update_check_finished.emit(info, manual)
+            except Exception as exc:
+                self.signals.update_check_failed.emit(str(exc), manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(object, bool)
+    def _on_update_check_finished(self, info: UpdateInfo | None, manual: bool) -> None:
+        self._checking_updates = False
+        if info is None:
+            return
+        if info.is_available:
+            self._latest_update = info
+            self.update_pill_btn.setText(f"Update v{info.latest_version}")
+            self.update_pill_btn.setVisible(True)
+            self.footer_status_label.setText(
+                f"WorkshopSync v{info.latest_version} is available! Click 'Update v{info.latest_version}' above."
+            )
+            if manual:
+                self._on_open_update_dialog()
+        else:
+            self.update_pill_btn.setVisible(False)
+            if manual:
+                self.footer_status_label.setText(
+                    f"WorkshopSync v{APP_VERSION} is up to date."
+                )
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Up to Date",
+                    f"WorkshopSync is already up to date (v{APP_VERSION}).",
+                )
+
+    @QtCore.Slot(str, bool)
+    def _on_update_check_failed(self, error_msg: str, manual: bool) -> None:
+        self._checking_updates = False
+        if not manual:
+            return
+        self.footer_status_label.setText(f"Update check failed: {error_msg}")
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle("Update Check Failed")
+        box.setText(f"Could not check GitHub Releases for updates:\n\n{error_msg}")
+        open_btn = box.addButton("Open Releases Page", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        box.addButton("OK", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() == open_btn:
+            webbrowser.open(f"{GITHUB_URL}/releases")
+
+    def _on_open_update_dialog(self) -> None:
+        if self._latest_update is None:
+            self._check_updates_async(manual=True)
+            return
+        dlg = UpdateDialog(self, self._latest_update)
+        dlg.exec()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if self._is_busy:

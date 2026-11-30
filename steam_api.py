@@ -256,7 +256,9 @@ def fetch_workshop_dependencies(
             if found:
                 deps[fid] = found
         except urllib.error.HTTPError as exc:
-            if exc.code == 429:
+            code = exc.code
+            exc.close()
+            if code == 429:
                 break
         except Exception:
             continue
@@ -367,6 +369,84 @@ def resolve_input(
         title=collection_title,
         app_id=resolved_app_id,
         is_collection=any_collection or len(items) > 1,
+        items=items,
+    )
+
+
+def resolve_share_code_data(
+    decoded: dict,
+    progress_cb: Callable[[str], None] | None = None,
+    api_key: str = "",
+    include_dependencies: bool = False,
+) -> CollectionResult:
+    """Resolve a decoded WSYNC1 share-code dict into a full CollectionResult via Steam API."""
+    ordered_ids = [str(x).strip() for x in (decoded.get("ids") or []) if str(x).strip().isdigit()]
+    if not ordered_ids:
+        raise ValueError("Share code contains no valid mod IDs.")
+
+    if progress_cb:
+        progress_cb(f"Resolving shared modpack ({len(ordered_ids)} mods)...")
+
+    dep_ids: list[str] = []
+    seen = set(ordered_ids)
+    if include_dependencies:
+        deps_map = fetch_workshop_dependencies(
+            ordered_ids, api_key=api_key, progress_cb=progress_cb
+        )
+        for req_list in deps_map.values():
+            for dep_id in req_list:
+                if dep_id not in seen:
+                    seen.add(dep_id)
+                    dep_ids.append(dep_id)
+
+    ids_to_fetch = list(dict.fromkeys([*ordered_ids, *dep_ids]))
+    details_map = fetch_item_details(ids_to_fetch, progress_cb=progress_cb)
+
+    declared_app = str(decoded.get("a") or "").strip()
+    if declared_app == "0":
+        declared_app = ""
+
+    items: list[WorkshopItem] = []
+    fallback_app = declared_app
+    dep_set = set(dep_ids)
+    for item_id in [*ordered_ids, *dep_ids]:
+        info = details_map.get(item_id, {})
+        item_app = str(info.get("consumer_app_id") or "").strip()
+        if item_app == "0":
+            item_app = ""
+        if not fallback_app and item_app:
+            fallback_app = item_app
+
+        title = str(info.get("title") or "").strip() or f"Workshop Item {item_id}"
+        file_size = _safe_int(info.get("file_size"), 0)
+        time_updated = _safe_int(info.get("time_updated"), 0)
+        items.append(
+            WorkshopItem(
+                item_id=item_id,
+                title=title,
+                app_id=item_app or declared_app,
+                file_size=file_size,
+                time_updated=time_updated,
+                is_dependency=(item_id in dep_set),
+            )
+        )
+
+    resolved_app = declared_app or fallback_app
+    if not resolved_app:
+        raise RuntimeError(
+            "Could not determine Steam App ID for this shared modpack."
+        )
+    for item in items:
+        if not item.app_id:
+            item.app_id = resolved_app
+
+    pack_title = str(decoded.get("n") or "").strip() or f"Shared Modpack ({len(items)} mods)"
+    source_id = str(decoded.get("src") or "").strip() or f"share-{ordered_ids[0]}"
+    return CollectionResult(
+        source_id=source_id,
+        title=pack_title,
+        app_id=resolved_app,
+        is_collection=True,
         items=items,
     )
 
