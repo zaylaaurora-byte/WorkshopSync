@@ -1,0 +1,50 @@
+name: Test & Build Windows Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+
+      - name: Run unit and GUI smoke tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build standalone Windows EXE
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          call build_exe.bat
+          powershell -NoProfile -Command "Compress-Archive -Path 'dist\WorkshopSync-Windows\*' -DestinationPath 'dist\WorkshopSync-Windows.zip' -Force"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/WorkshopSync.exe
+            dist/WorkshopSync-Windows.zip
+          generate_release_notes: true
