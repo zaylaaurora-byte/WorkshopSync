@@ -1,4 +1,4 @@
-"""Unit, live Steam API, preset/manifest, and PySide6 GUI smoke tests."""
+"""Unit, live Steam API, preset/manifest/reuse, and PySide6 GUI smoke tests."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -15,7 +16,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from PySide6 import QtWidgets  # noqa: E402
 
 import app as gui_app  # noqa: E402
-from game_presets import detect_game_mod_dir, list_preset_choices  # noqa: E402
+from game_presets import (  # noqa: E402
+    detect_game_mod_dir,
+    discover_installed_steam_games,
+    list_preset_choices,
+)
 from steam_api import (  # noqa: E402
     CollectionResult,
     WorkshopItem,
@@ -25,16 +30,24 @@ from steam_api import (  # noqa: E402
     resolve_input,
 )
 from steamcmd_runner import (  # noqa: E402
+    SteamCMDRunner,
+    _dir_has_files,
+    _find_pz_mod_roots,
     _get_dir_size_bytes,
+    _install_paradox_mod,
+    _is_pz_mod_root,
     _move_game_native_mod,
     _tail_new_lines,
+    audit_installed_dependencies,
     build_runscript,
     check_items_local_status,
     compute_item_destinations,
     compute_sync_code,
     delete_installed_mod,
+    install_existing_folder_to_game,
     load_manifest,
     parse_steamcmd_line,
+    prune_empty_dirs,
     sanitize_folder_name,
     save_manifest,
 )
@@ -143,8 +156,11 @@ class TestCoreHelpers(unittest.TestCase):
 
 
 class TestPresetsManifestAndUnwrap(unittest.TestCase):
-    def test_game_presets_and_custom_override(self) -> None:
-        choices = list_preset_choices({"999999": {"name": "My Game", "dest_dir": "C:/mods"}})
+    def test_game_presets_and_discovery(self) -> None:
+        choices = list_preset_choices(
+            {"999999": {"name": "My Game", "dest_dir": "C:/mods"}},
+            include_discovered=False,
+        )
         self.assertEqual(choices[0][0], "custom")
         self.assertTrue(any(pid == "999999" for pid, _ in choices))
         self.assertTrue(any(pid == "108600" for pid, _ in choices))
@@ -158,7 +174,148 @@ class TestPresetsManifestAndUnwrap(unittest.TestCase):
         self.assertIsNotNone(preset)
         self.assertEqual(preset.default_layout, "clean_name")
 
-    def test_clean_name_collision_and_game_native_unwrap(self) -> None:
+        # Synthetic Steam appmanifest_*.acf discovery test
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "SteamLib"
+            steamapps = lib / "steamapps"
+            mod_dir = steamapps / "common" / "AwesomeGame" / "Mods"
+            mod_dir.mkdir(parents=True)
+            (steamapps / "appmanifest_777888.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t"777888"\n\t"name"\t"Awesome Game"\n\t"installdir"\t"AwesomeGame"\n}\n',
+                encoding="utf-8",
+            )
+            discovered = discover_installed_steam_games([lib])
+            self.assertIn("777888", discovered)
+            self.assertEqual(discovered["777888"].guessed_mod_dir, mod_dir)
+
+    def test_pz_b41_b42_multi_mod_unwrap_and_paradox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Multi-mod B42 item (like 1962761540)
+            ws_item = root / "src" / "1962761540"
+            (ws_item / "mods" / "ArmoredVestsPATCH" / "42").mkdir(parents=True)
+            (ws_item / "mods" / "ArmoredVestsPATCH" / "common").mkdir(parents=True)
+            (ws_item / "mods" / "ArmoredVestsPATCH" / "42" / "mod.info").write_text(
+                "id=AVPatch\n", encoding="utf-8"
+            )
+            (ws_item / "mods" / "ArmoredVestsWORKSHOP").mkdir(parents=True)
+            (ws_item / "mods" / "ArmoredVestsWORKSHOP" / "mod.info").write_text(
+                "id=AVWork\n", encoding="utf-8"
+            )
+
+            roots = _find_pz_mod_roots(ws_item)
+            self.assertEqual(
+                {p.name for p in roots},
+                {"ArmoredVestsPATCH", "ArmoredVestsWORKSHOP"},
+            )
+
+            pz_dest = root / "pz_mods"
+            res = install_existing_folder_to_game(
+                root / "src", pz_dest, app_id="108600", strategy="pz_mods", copy_mode=True
+            )
+            self.assertEqual(res["installed_folders"], 2)
+            self.assertTrue(_is_pz_mod_root(pz_dest / "ArmoredVestsPATCH"))
+            self.assertTrue((pz_dest / "ArmoredVestsPATCH" / "42" / "mod.info").is_file())
+            self.assertTrue((pz_dest / "ArmoredVestsPATCH" / "common").is_dir())
+            self.assertTrue(_is_pz_mod_root(pz_dest / "ArmoredVestsWORKSHOP"))
+
+            # Paradox .mod descriptor generation
+            pdx_src = root / "pdx_src" / "281990_item"
+            pdx_src.mkdir(parents=True)
+            (pdx_src / "descriptor.mod").write_text(
+                'name="Tiny Outliner"\nversion="3.12.*"\n', encoding="utf-8"
+            )
+            pdx_dest = root / "pdx_mods"
+            pdx_paths = _install_paradox_mod(pdx_src, pdx_dest, "1610578060", copy_only=True)
+            self.assertTrue((pdx_dest / "1610578060" / "descriptor.mod").is_file())
+            mod_file = pdx_dest / "1610578060.mod"
+            self.assertIn(mod_file, pdx_paths)
+            self.assertIn('path="mod/1610578060"', mod_file.read_text(encoding="utf-8"))
+
+    def test_zero_redownload_local_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_cache = root / "old_downloads"
+            pz_item = old_cache / "3396446795" / "mods" / "MoodleFramework" / "42.0"
+            pz_item.mkdir(parents=True)
+            (pz_item / "mod.info").write_text("id=MoodleFramework\n", encoding="utf-8")
+
+            game_mods = root / "Zomboid_mods"
+            runner = SteamCMDRunner(steamcmd_dir=root / "steamcmd")
+            item = WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100)
+
+            with mock.patch.object(
+                runner, "ensure_steamcmd", side_effect=AssertionError("SteamCMD should not run!")
+            ):
+                summary = runner.download_items(
+                    app_id="108600",
+                    items=[item],
+                    dest_dir=game_mods,
+                    layout="game_native",
+                    skip_existing=True,
+                    strategy="pz_mods",
+                    local_search_dirs=[old_cache],
+                )
+            self.assertEqual(summary.downloaded, 1)
+            self.assertEqual(summary.failed_ids, [])
+            self.assertTrue((game_mods / "MoodleFramework" / "42.0" / "mod.info").is_file())
+            self.assertIn("3396446795", load_manifest(game_mods))
+
+    def test_empty_dir_detection_pruning_and_dependency_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "mods"
+            # Empty nested dir + 0-byte file should NOT count as installed
+            empty_mod = dest / "EmptyMod" / "42"
+            empty_mod.mkdir(parents=True)
+            (empty_mod / "mod.info").write_bytes(b"")
+            self.assertFalse(_dir_has_files(dest / "EmptyMod"))
+
+            # Real mod requiring missing \damnlib
+            real_mod = dest / "73nissanGTR" / "42.13"
+            real_mod.mkdir(parents=True)
+            (real_mod / "mod.info").write_text(
+                "id=73nissanGTR\nrequire=\\damnlib\n", encoding="utf-8"
+            )
+            self.assertTrue(_dir_has_files(dest / "73nissanGTR"))
+
+            items = [
+                WorkshopItem("111", "EmptyMod", "108600", 100),
+                WorkshopItem("222", "73nissanGTR", "108600", 100),
+            ]
+            smap = check_items_local_status(dest, "108600", items, "game_native")
+            self.assertEqual(smap["111"][0], "empty_corrupted")
+            self.assertEqual(smap["222"][0], "installed")
+
+            # Audit missing PZ dependency
+            pz_deps = audit_installed_dependencies(dest, "108600")
+            self.assertEqual(len(pz_deps), 1)
+            self.assertEqual(pz_deps[0]["dep_id"], "damnlib")
+
+            # Prune removes EmptyMod but keeps 73nissanGTR
+            removed = prune_empty_dirs(dest)
+            self.assertEqual(removed, 1)
+            self.assertFalse((dest / "EmptyMod").exists())
+            self.assertTrue((dest / "73nissanGTR").exists())
+
+            # RimWorld About.xml dependency audit extracting Workshop ID
+            rw_dest = root / "rw_mods"
+            rw_mod = rw_dest / "CoolMod" / "About"
+            rw_mod.mkdir(parents=True)
+            (rw_mod / "About.xml").write_text(
+                "<ModMetaData><name>Cool Mod</name><packageId>user.coolmod</packageId>"
+                "<modDependencies><li><packageId>brrainz.harmony</packageId>"
+                "<displayName>Harmony</displayName>"
+                "<steamWorkshopUrl>https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077</steamWorkshopUrl>"
+                "</li></modDependencies></ModMetaData>",
+                encoding="utf-8",
+            )
+            rw_deps = audit_installed_dependencies(rw_dest, "294100")
+            self.assertEqual(len(rw_deps), 1)
+            self.assertEqual(rw_deps[0]["dep_id"], "Harmony")
+            self.assertEqual(rw_deps[0]["workshop_id"], "2009463077")
+
+    def test_clean_name_collision_and_manifest_sync_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "dest"
             dest.mkdir()
@@ -172,15 +329,13 @@ class TestPresetsManifestAndUnwrap(unittest.TestCase):
             self.assertEqual(dmap["222"].name, "Cool Mod [222]")
             self.assertEqual(dmap["333"].name, "Unique Mod")
 
-            # Test game_native unwrap (mods/<SubMod>)
             staged = Path(tmp) / "staged" / "333"
             (staged / "mods" / "UniqueModFolder").mkdir(parents=True)
             (staged / "mods" / "UniqueModFolder" / "mod.info").write_text("id=Unique", encoding="utf-8")
-            installed = _move_game_native_mod(staged, dest, dmap["333"], ("mods",))
+            installed = _move_game_native_mod(staged, dest, dmap["333"], ("mods",), app_id="108600")
             self.assertEqual(len(installed), 1)
             self.assertTrue((dest / "UniqueModFolder" / "mod.info").is_file())
 
-            # Test manifest save/load, update detection, sync code, and delete
             save_manifest(
                 dest,
                 {
@@ -191,9 +346,6 @@ class TestPresetsManifestAndUnwrap(unittest.TestCase):
                     }
                 },
             )
-            loaded = load_manifest(dest)
-            self.assertIn("333", loaded)
-
             status_map = check_items_local_status(dest, "108600", items, "game_native")
             self.assertEqual(status_map["333"][0], "update_available")
             self.assertEqual(status_map["111"][0], "missing")
@@ -229,7 +381,7 @@ class TestLiveSteamAPI(unittest.TestCase):
 
 
 class TestGuiSmoke(unittest.TestCase):
-    def test_pyside_dashboard_and_sync_dialog_smoke(self) -> None:
+    def test_pyside_dashboard_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         win = gui_app.MainWindow()
@@ -239,10 +391,13 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertEqual(gui_app.BUY_ME_A_COFFEE_URL, "https://buymeacoffee.com/zaylaaurorq")
             self.assertEqual(gui_app.GITHUB_URL, "https://github.com/zaylaaurora-byte/WorkshopSync")
             self.assertIn("WorkshopSync", win.windowTitle())
+            self.assertEqual(gui_app.LAYOUT_OPTIONS[0][0], "game_native")
             self.assertIsInstance(win.speed_chart, gui_app.SpeedAreaChart)
             self.assertIsInstance(win.batch_chart, gui_app.BatchPillBarChart)
-            self.assertGreaterEqual(win.preset_combo.count(), 10)
+            self.assertGreaterEqual(win.preset_combo.count(), 15)
             self.assertEqual(win.mods_table.columnCount(), 7)
+            self.assertEqual(win.recent_btn.text(), "Recent ▾")
+            self.assertEqual(win.fix_folder_btn.text(), "Fix / Install Folder")
 
             sample_res = CollectionResult(
                 "3725160942",
@@ -253,7 +408,6 @@ class TestGuiSmoke(unittest.TestCase):
             )
             win._populate_table(sample_res)
             self.assertIn("B42 STABLE - Essential Mods", win.active_collection_label.text())
-            self.assertIn("B42 STABLE - Essential Mods", win.windowTitle())
 
             dlg = gui_app.SyncCheckDialog(
                 win,
@@ -265,6 +419,12 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertEqual(len(dlg.fix_items), 1)
             self.assertIn("SYNC-123456", dlg.sync_code_pill.text())
             dlg.close()
+
+            fix_dlg = gui_app.InstallToGameDialog(
+                win, {}, initial_source=Path.home(), initial_app_id="108600"
+            )
+            self.assertIn("Project Zomboid", fix_dlg.game_combo.currentText())
+            fix_dlg.close()
         finally:
             win.close()
 

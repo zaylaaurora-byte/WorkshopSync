@@ -25,6 +25,7 @@ class WorkshopItem:
     file_size: int = 0
     time_updated: int = 0
     status: str = "Queued"
+    is_dependency: bool = False
 
 
 @dataclass
@@ -176,9 +177,97 @@ def _safe_int(value: object, default: int = 0) -> int:
         return default
 
 
+def fetch_workshop_dependencies(
+    item_ids: list[str],
+    api_key: str = "",
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, list[str]]:
+    """Resolve required Steam Workshop dependencies (via Steam Web API key or polite HTML fallback)."""
+    deps: dict[str, list[str]] = {}
+    unique_ids = list(dict.fromkeys(str(i) for i in item_ids if str(i).strip()))
+    if not unique_ids:
+        return deps
+
+    clean_key = (api_key or "").strip()
+    if clean_key:
+        for start in range(0, len(unique_ids), 50):
+            chunk = unique_ids[start : start + 50]
+            if progress_cb:
+                progress_cb(
+                    f"Checking mod dependencies ({min(start + len(chunk), len(unique_ids))}/{len(unique_ids)})..."
+                )
+            params: dict[str, object] = {
+                "key": clean_key,
+                "includechildren": "true",
+            }
+            for idx, fid in enumerate(chunk):
+                params[f"publishedfileids[{idx}]"] = fid
+            url = (
+                f"{STEAM_API_BASE}/IPublishedFileService/GetDetails/v1/?"
+                + urllib.parse.urlencode(params)
+            )
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "WorkshopSync/1.1"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                for entry in data.get("response", {}).get("publishedfiledetails", []):
+                    parent_id = str(entry.get("publishedfileid") or "").strip()
+                    children = entry.get("children") or []
+                    if parent_id and children:
+                        req_ids = [
+                            str(ch.get("publishedfileid") or "").strip()
+                            for ch in children
+                            if str(ch.get("publishedfileid") or "").strip()
+                            and str(ch.get("publishedfileid") or "").strip() != parent_id
+                        ]
+                        if req_ids:
+                            deps[parent_id] = list(dict.fromkeys(req_ids))
+            except Exception:
+                break
+        return deps
+
+    # Without an API key, politely inspect up to 8 items via Workshop HTML (stopping immediately on 429)
+    if len(unique_ids) > 8:
+        return deps
+
+    for idx, fid in enumerate(unique_ids, start=1):
+        if progress_cb:
+            progress_cb(f"Checking required items ({idx}/{len(unique_ids)})...")
+        url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={fid}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+            pos = html.find('id="RequiredItems"')
+            if pos == -1:
+                continue
+            snippet = html[pos : pos + 4000]
+            end_pos = snippet.find('class="panel"')
+            if end_pos != -1:
+                snippet = snippet[:end_pos]
+            found = [
+                x
+                for x in dict.fromkeys(re.findall(r"filedetails/\?id=(\d+)", snippet))
+                if x != fid
+            ]
+            if found:
+                deps[fid] = found
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                break
+        except Exception:
+            continue
+    return deps
+
+
 def resolve_input(
     text: str,
     progress_cb: Callable[[str], None] | None = None,
+    api_key: str = "",
+    include_dependencies: bool = True,
 ) -> CollectionResult:
     """Resolve pasted Steam Workshop URL(s) or ID(s) into a CollectionResult."""
     source_ids = extract_workshop_ids(text)
@@ -209,8 +298,19 @@ def resolve_input(
     if not all_item_ids:
         raise RuntimeError("This collection has no downloadable items (it may be empty or private).")
 
-    # Fetch metadata for root IDs (if any collection) plus all resolved items in one pass.
-    ids_to_fetch = list(dict.fromkeys(source_ids + all_item_ids))
+    dep_ids: list[str] = []
+    if include_dependencies:
+        deps_map = fetch_workshop_dependencies(
+            all_item_ids, api_key=api_key, progress_cb=progress_cb
+        )
+        for req_list in deps_map.values():
+            for dep_id in req_list:
+                if dep_id not in seen_items:
+                    seen_items.add(dep_id)
+                    dep_ids.append(dep_id)
+
+    # Fetch metadata for root IDs + collection items + discovered dependency items
+    ids_to_fetch = list(dict.fromkeys(source_ids + all_item_ids + dep_ids))
     details_map = fetch_item_details(ids_to_fetch, progress_cb=progress_cb)
 
     primary_id = source_ids[0]
@@ -221,7 +321,8 @@ def resolve_input(
 
     items: list[WorkshopItem] = []
     fallback_app_id = ""
-    for item_id in all_item_ids:
+    dep_id_set = set(dep_ids)
+    for item_id in [*all_item_ids, *dep_ids]:
         info = details_map.get(item_id, {})
         item_app = str(info.get("consumer_app_id") or "").strip()
         if item_app == "0":
@@ -239,6 +340,7 @@ def resolve_input(
                 app_id=item_app or root_app_id,
                 file_size=file_size,
                 time_updated=time_updated,
+                is_dependency=(item_id in dep_id_set),
             )
         )
 

@@ -7,7 +7,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/zaylaaurorq)
 
-> **Download entire Steam Workshop collections in one click—no manual SteamCMD commands, no cryptic numeric mod folders, live download telemetry, and instant multiplayer modpack verification.**
+> **Download entire Steam Workshop collections in one click—automatically configured for Project Zomboid (B41/B42) and any installed Steam game, with zero-redownload local reuse, live download telemetry, and multiplayer modpack sync.**
 
 ![WorkshopSync Dashboard](docs/screenshot.png)
 
@@ -15,14 +15,18 @@
 
 ## What It Does
 
-SteamCMD doesn't support downloading a Steam Workshop **collection URL** directly—normally you have to look up every mod ID one by one, type `workshop_download_item` commands manually, rename folders, and babysit timeouts.
+SteamCMD doesn't support downloading a Steam Workshop **collection URL** directly, and raw Workshop downloads drop numeric wrapper folders (`1962761540\mods\...`) that games won't load out of the box.
 
 **WorkshopSync** automates the entire pipeline behind a modern dark dashboard:
 
-1. **Paste or drag & drop** any Steam Workshop collection link, single mod link, or list of mod IDs.
-2. **Auto-installs SteamCMD** on your first download (zero manual setup).
-3. **Downloads in smart batches with auto-retry** while streaming live `MB/s` speeds, byte progress, active collection name, and real-time logs.
-4. **Cleans & installs mods directly** into your game's mod directory—including unwrapping `mods/*` folders automatically for games like **Project Zomboid (Build 41 / Build 42)**.
+1. **Paste, drag & drop, or pick from `Recent ▾`** any Steam Workshop collection link, single mod link, or list of mod IDs.
+2. **Universal Steam Game Auto-Discovery & Auto-Setup:** Scans your Steam `libraryfolders.vdf` & `appmanifest_*.acf` files across every drive, detects the game's real mods folder, and switches to **Game-Ready (Auto)** automatically.
+3. **Zero-Redownload Local Reuse:** If you already downloaded mods to another folder (like `Downloads\WorkshopMods`) or subscribed via Steam, WorkshopSync detects and unwraps those local copies into your game's mods folder in seconds—no re-downloading required.
+4. **Game-Ready Unwrapping & Installers:**
+   - **Project Zomboid (B41 & B42):** Detects `mod.info`, `common/mod.info`, and `42/mod.info` roots (including multi-mod Workshop items) and places every mod folder directly at depth 1 in `Zomboid\mods\`.
+   - **Paradox Interactive (Stellaris, HOI4, CK3, EU4, Victoria 3):** Automatically generates `<id>.mod` descriptors with `path="mod/<id>"` so the Paradox Launcher sees them immediately.
+   - **RimWorld, Cities: Skylines, Garry's Mod, Arma 3, L4D2, tModLoader & Any Steam Game:** Smartly unwraps inner `mods/`, `Mods/`, `addons/`, `.vpk`/`.tmod`/`.gma` packages, or cleans folder names.
+5. **Fix / Install Existing Folder (`Fix / Install Folder`):** Already have a folder full of numeric Workshop downloads that aren't showing up in-game? Click **Fix / Install Folder** to unwrap and install them all into your game's mods folder in one click.
 
 ---
 
@@ -30,30 +34,28 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 
 - **Autonomous SteamCMD Engine:** Automatically downloads, initializes, and updates Valve's official `steamcmd.exe` under `%LOCALAPPDATA%\WorkshopSync` (or local `steamcmd/` when run from source).
 - **Live Real-Time Telemetry:** Real-time speed area chart (`MB/s`), per-batch pill-bar chart, live active mod & collection progress, and a scrolling **LIVESTREAM** SteamCMD console.
-- **Clean Mod Renaming:** Strips noisy `[B42]` / `(Build 41/42)` tags so folders are named cleanly (e.g., `Project RV Interior` instead of `3543229299`), with automatic collision protection.
-- **Game-Native Auto-Unwrap & 1-Click Game Presets:** Scans your Steam `libraryfolders.vdf` and Windows paths to detect installed games and offer a 1-click **`⚡ Use <Game> Mods Folder`** button.
+- **Recent Collections Memory (`Recent ▾`):** Remembers previously fetched/downloaded collections so you can reload or re-sync any modpack in one click.
+- **Clean Mod Renaming:** Strips noisy `[B42]` / `(Build 41/42)` tags so folders are named cleanly, with automatic collision protection.
 - **Per-Mod Open File Location (`📂`):** Click the folder icon on any mod row (or right-click → **Open File Location**) to jump straight to that mod in Windows Explorer.
 - **Verify & Mate Sync (`🔍 Verify & Sync`):** Generates a deterministic 6-character **Mate Sync Code** (`SYNC-XXXXXX`), lists any failed/missing/outdated mods with exact reasons, copies a Discord-ready report for friends, and fixes all broken mods in 1 click.
 - **Smart Update Detection:** Tracks downloaded `time_updated` timestamps in `.offscript_manifest.json` so re-checking a 200-mod collection only downloads mods that actually updated.
-- **Selective Queue & Server Export:** Check/uncheck individual mods, filter by `ALL | ACTIVE | DONE | FAILED`, or click **Export List** for dedicated server `WorkshopItems=...` configs.
 
 ---
 
-## Supported Games (Auto-Detected Presets)
+## Supported Games (Built-In + Universal Auto-Detection)
 
-| Game | Steam App ID | Default Naming / Install Mode | Auto-Detected Mod Path |
+| Game | Steam App ID | Game-Ready Strategy | Auto-Detected Mod Path |
 | --- | --- | --- | --- |
-| **Project Zomboid** (B41 / B42) | `108600` | Game-Native (`mods/*` unwrap) | `%USERPROFILE%\Zomboid\mods` |
-| **RimWorld** | `294100` | Clean Name | `...\steamapps\common\RimWorld\Mods` |
-| **Cities: Skylines** | `255710` | Clean Name | `%LOCALAPPDATA%\Colossal Order\Cities_Skylines\Addons\Mods` |
-| **Garry's Mod** | `4000` | Clean Name | `...\steamapps\common\GarrysMod\garrysmod\addons` |
-| **Arma 3** | `107410` | Clean Name | `...\steamapps\common\Arma 3\!Workshop` |
-| **Stellaris** | `281990` | Workshop ID | `Documents\Paradox Interactive\Stellaris\mod` |
-| **Hearts of Iron IV** | `394360` | Workshop ID | `Documents\Paradox Interactive\Hearts of Iron IV\mod` |
-| **Left 4 Dead 2** | `550` | Clean Name | `...\steamapps\common\Left 4 Dead 2\left4dead2\addons` |
-| **tModLoader (Terraria)** | `1281930` | Clean Name | `Documents\My Games\Terraria\tModLoader\Mods` |
-| **Wallpaper Engine** | `431960` | Clean Name | `...\steamapps\common\wallpaper_engine\projects\myprojects` |
-| **Any Other Steam Game** | Any | Custom Preset | Save any folder once via **+ Save Preset** |
+| **Project Zomboid** (B41 / B42) | `108600` | `pz_mods` (`42/` + `common/` + `mod.info` unwrap) | `%USERPROFILE%\Zomboid\mods` |
+| **RimWorld** | `294100` | Smart unwrap (`About/About.xml`) | `...\steamapps\common\RimWorld\Mods` |
+| **Cities: Skylines** | `255710` | Smart unwrap | `%LOCALAPPDATA%\Colossal Order\Cities_Skylines\Addons\Mods` |
+| **Garry's Mod** | `4000` | Smart unwrap / `.gma` | `...\steamapps\common\GarrysMod\garrysmod\addons` |
+| **Arma 3** | `107410` | Smart unwrap | `...\steamapps\common\Arma 3\!Workshop` |
+| **Stellaris / HOI4 / CK3 / EU4 / Vic 3** | `281990` / `394360` / ... | `paradox_mod` (auto `.mod` descriptor) | `Documents\Paradox Interactive\<Game>\mod` |
+| **Left 4 Dead 2** | `550` | `single_file` (`.vpk`) | `...\steamapps\common\Left 4 Dead 2\left4dead2\addons` |
+| **tModLoader (Terraria)** | `1281930` | `single_file` (`.tmod`) | `Documents\My Games\Terraria\tModLoader\Mods` |
+| **Barotrauma / Kenshi / Bannerlord / 7D2D / DayZ / XCOM 2** | Built-in | Smart unwrap | Auto-detected from Steam library |
+| **Any Installed Steam Game** | Auto-scanned | `appmanifest_*.acf` discovery + smart unwrap | Auto-probed + **+ Save Preset** |
 
 ---
 
@@ -86,12 +88,12 @@ build_exe.bat
 
 ## FAQ & Troubleshooting
 
+- **I downloaded mods before, and they aren't showing up in Project Zomboid / my game!**
+  Click **`Fix / Install Folder`**, pick your old downloads folder (e.g. `Downloads\WorkshopMods`), pick your game (e.g. `Project Zomboid`), and click **Install / Fix Mods Now**. WorkshopSync unwraps every mod folder directly into `Zomboid\mods\` without re-downloading!
 - **Do I need to log into Steam?**
   No for most games—Project Zomboid, RimWorld, Stellaris, and many others allow **anonymous** downloads. For games that restrict anonymous Workshop access (`No subscription` or `Access Denied`), open **Settings** (gear icon), enable **Use Steam Account**, and click **Retry Failed**. Passwords are never saved to disk.
 - **How do my friend and I make sure our modpacks match?**
-  Load the same collection and click **🔍 Verify & Sync**. Compare your 6-character **Mate Sync Code** (`SYNC-XXXXXX`)—if they match, you have the exact same mods installed and up-to-date. If any mod failed, click **Copy Report for Mate** or **Fix & Sync Issues**.
-- **Where are SteamCMD files stored?**
-  Inside `steamcmd/` next to the script (or `%LOCALAPPDATA%\WorkshopSync\steamcmd` when using the standalone `.exe`).
+  Load the same collection and click **🔍 Verify & Sync**. Compare your 6-character **Mate Sync Code** (`SYNC-XXXXXX`)—if they match, you have the exact same mods installed and up-to-date.
 
 ---
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from game_presets import detect_game_mod_dir, list_preset_choices
+from game_presets import detect_game_mod_dir, find_steam_libraries, list_preset_choices
 from steam_api import (
     CollectionResult,
     WorkshopItem,
@@ -26,10 +26,14 @@ from steamcmd_runner import (
     DownloadSummary,
     LiveTelemetry,
     SteamCMDRunner,
+    audit_installed_dependencies,
     check_items_local_status,
     compute_sync_code,
     delete_installed_mod,
     get_runtime_data_dir,
+    install_existing_folder_to_game,
+    parse_pz_mod_ids,
+    prune_empty_dirs,
     resolve_installed_paths,
 )
 
@@ -43,9 +47,9 @@ BUY_ME_A_COFFEE_URL = "https://buymeacoffee.com/zaylaaurorq"
 GITHUB_URL = "https://github.com/zaylaaurora-byte/WorkshopSync"
 
 LAYOUT_OPTIONS = [
+    ("game_native", "Game-Ready (Auto)"),
     ("clean_name", "Clean Name"),
     ("name_id", "Name + ID"),
-    ("game_native", "Game-Native (Unwrap)"),
     ("id", "Workshop ID"),
     ("steam", "Steam Layout"),
 ]
@@ -277,12 +281,16 @@ class SyncCheckDialog(QtWidgets.QDialog):
         status_map: dict[str, tuple[str, list[Path]]],
         failed_reasons: dict[str, str],
         sync_code: str,
+        dest_dir: Path | None = None,
+        missing_deps: list[dict[str, object]] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Verify & Sync — {result.title}")
-        self.resize(780, 520)
-        self.setMinimumSize(640, 400)
+        self.resize(820, 540)
+        self.setMinimumSize(660, 420)
         self.fix_items: list[WorkshopItem] = []
+        self._dest_dir = Path(dest_dir) if dest_dir else None
+        self._missing_deps = list(missing_deps or [])
 
         self.setStyleSheet(
             """
@@ -322,26 +330,63 @@ class SyncCheckDialog(QtWidgets.QDialog):
         )
 
         installed_items: list[WorkshopItem] = []
-        issue_rows: list[tuple[WorkshopItem, str, str]] = []
+        # (display_name, id_or_dep, reason, color, link_url)
+        issue_rows: list[tuple[str, str, str, str, str]] = []
         missing_count = 0
         update_count = 0
+        fix_id_set: set[str] = set()
 
         for it in result.items:
             state, _paths = status_map.get(it.item_id, ("missing", []))
+            name_disp = clean_mod_title(it.title) or it.title
+            steam_url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={it.item_id}"
             if it.item_id in failed_reasons:
                 missing_count += 1
-                issue_rows.append((it, f"Failed: {failed_reasons[it.item_id]}", "#fb7185"))
+                issue_rows.append(
+                    (name_disp, it.item_id, f"Failed: {failed_reasons[it.item_id]}", "#fb7185", steam_url)
+                )
                 self.fix_items.append(it)
+                fix_id_set.add(it.item_id)
+            elif state == "empty_corrupted":
+                missing_count += 1
+                issue_rows.append(
+                    (name_disp, it.item_id, "Empty / Corrupted (0 files) — will re-download", "#fb7185", steam_url)
+                )
+                self.fix_items.append(it)
+                fix_id_set.add(it.item_id)
             elif state == "missing":
                 missing_count += 1
-                issue_rows.append((it, "Missing locally", "#fb7185"))
+                issue_rows.append((name_disp, it.item_id, "Missing locally", "#fb7185", steam_url))
                 self.fix_items.append(it)
+                fix_id_set.add(it.item_id)
             elif state == "update_available":
                 update_count += 1
-                issue_rows.append((it, "Update available on Steam", "#fbbf24"))
+                issue_rows.append(
+                    (name_disp, it.item_id, "Update available on Steam", "#fbbf24", steam_url)
+                )
                 self.fix_items.append(it)
+                fix_id_set.add(it.item_id)
             else:
                 installed_items.append(it)
+
+        for dep in self._missing_deps:
+            dep_id = str(dep.get("dep_id") or "")
+            req_by = [str(x) for x in (dep.get("required_by") or [])]
+            ws_id = str(dep.get("workshop_id") or "").strip()
+            search_url = str(dep.get("search_url") or "")
+            by_preview = ", ".join(req_by[:2]) + ("…" if len(req_by) > 2 else "")
+            reason = f"Missing dependency (required by {by_preview})"
+            issue_rows.append((dep_id, ws_id or "Lookup", reason, "#fb923c", search_url))
+            if ws_id and ws_id not in fix_id_set:
+                fix_id_set.add(ws_id)
+                self.fix_items.append(
+                    WorkshopItem(
+                        item_id=ws_id,
+                        title=dep_id,
+                        app_id=result.app_id,
+                        is_dependency=True,
+                    )
+                )
 
         root_layout = QtWidgets.QVBoxLayout(self)
         root_layout.setContentsMargins(16, 16, 16, 14)
@@ -424,14 +469,15 @@ class SyncCheckDialog(QtWidgets.QDialog):
             self.issues_table.setColumnWidth(2, 230)
             self.issues_table.setColumnWidth(3, 62)
 
-            for r, (it, reason, color) in enumerate(issue_rows):
-                c0 = QtWidgets.QTableWidgetItem(clean_mod_title(it.title) or it.title)
-                c1 = QtWidgets.QTableWidgetItem(it.item_id)
+            for r, (name_disp, id_disp, reason, color, link_url) in enumerate(issue_rows):
+                c0 = QtWidgets.QTableWidgetItem(name_disp)
+                c1 = QtWidgets.QTableWidgetItem(id_disp)
                 c2 = QtWidgets.QTableWidgetItem(reason)
                 c2.setForeground(QtGui.QColor(color))
                 c3 = QtWidgets.QTableWidgetItem("↗")
                 c3.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                c3.setToolTip("Open on Steam Workshop")
+                c3.setToolTip(link_url or "Open on Steam Workshop")
+                c3.setData(QtCore.Qt.ItemDataRole.UserRole, link_url)
                 self.issues_table.setItem(r, 0, c0)
                 self.issues_table.setItem(r, 1, c1)
                 self.issues_table.setItem(r, 2, c2)
@@ -446,8 +492,14 @@ class SyncCheckDialog(QtWidgets.QDialog):
         self.fix_btn = QtWidgets.QPushButton(f"⚡ Fix && Sync Issues ({len(self.fix_items)})")
         self.fix_btn.setObjectName("FixBtn")
         self.fix_btn.setEnabled(bool(self.fix_items))
-        self.fix_btn.clicked.connect(self.accept)
+        self.fix_btn.clicked.connect(self._on_fix_and_accept)
         btns.addWidget(self.fix_btn)
+
+        self.clean_empty_btn = QtWidgets.QPushButton("🧹 Clean Empty Folders")
+        self.clean_empty_btn.setObjectName("SecBtn")
+        self.clean_empty_btn.setEnabled(self._dest_dir is not None)
+        self.clean_empty_btn.clicked.connect(self._on_clean_empty)
+        btns.addWidget(self.clean_empty_btn)
 
         self.copy_report_btn = QtWidgets.QPushButton("📋 Copy Report for Mate")
         self.copy_report_btn.setObjectName("SecBtn")
@@ -465,24 +517,37 @@ class SyncCheckDialog(QtWidgets.QDialog):
 
         _apply_dark_titlebar(self)
 
+    def _on_fix_and_accept(self) -> None:
+        if self._dest_dir is not None:
+            prune_empty_dirs(self._dest_dir)
+        self.accept()
+
+    def _on_clean_empty(self) -> None:
+        if self._dest_dir is None:
+            return
+        removed = prune_empty_dirs(self._dest_dir)
+        self.clean_empty_btn.setText(f"✓ Cleaned ({removed})")
+
     def _on_issue_cell_clicked(self, row: int, col: int) -> None:
         if col == 3 and self.issues_table is not None:
-            id_cell = self.issues_table.item(row, 1)
-            if id_cell:
-                webbrowser.open(f"https://steamcommunity.com/sharedfiles/filedetails/?id={id_cell.text()}")
+            link_cell = self.issues_table.item(row, 3)
+            url = link_cell.data(QtCore.Qt.ItemDataRole.UserRole) if link_cell else None
+            if url:
+                webbrowser.open(str(url))
 
     def _on_issue_double_click(self, row: int, _col: int) -> None:
         if self.issues_table is not None:
-            id_cell = self.issues_table.item(row, 1)
-            if id_cell:
-                webbrowser.open(f"https://steamcommunity.com/sharedfiles/filedetails/?id={id_cell.text()}")
+            link_cell = self.issues_table.item(row, 3)
+            url = link_cell.data(QtCore.Qt.ItemDataRole.UserRole) if link_cell else None
+            if url:
+                webbrowser.open(str(url))
 
     def _copy_report(
         self,
         result: CollectionResult,
         sync_code: str,
         installed_count: int,
-        issue_rows: list[tuple[WorkshopItem, str, str]],
+        issue_rows: list[tuple[str, str, str, str, str]],
     ) -> None:
         lines = [
             f"Collection: {result.title} (ID: {result.source_id} | App {result.app_id})",
@@ -492,15 +557,245 @@ class SyncCheckDialog(QtWidgets.QDialog):
         if issue_rows:
             lines.append("")
             lines.append(f"Issues ({len(issue_rows)}):")
-            for it, reason, _color in issue_rows:
-                lines.append(
-                    f"- {clean_mod_title(it.title)} [{it.item_id}] -> {reason} "
-                    f"(https://steamcommunity.com/sharedfiles/filedetails/?id={it.item_id})"
-                )
+            for name_disp, id_disp, reason, _color, link_url in issue_rows:
+                lines.append(f"- {name_disp} [{id_disp}] -> {reason} ({link_url})")
         else:
             lines.append("Status: All mods synced & ready!")
         QtWidgets.QApplication.clipboard().setText("\n".join(lines))
         self.copy_report_btn.setText("✓ Copied!")
+
+
+class InstallToGameDialog(QtWidgets.QDialog):
+    """Unwrap & install existing downloaded mod folders so any Steam game detects them."""
+
+    _finished_sig = QtCore.Signal(object)
+    _error_sig = QtCore.Signal(str)
+    _progress_sig = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        custom_presets: dict[str, dict],
+        initial_source: Path,
+        initial_app_id: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Fix / Install Existing Mods to Game")
+        self.resize(640, 340)
+        self._custom_presets = custom_presets
+        self._preset_ids: list[str] = []
+        self._is_running = False
+
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #0b0f17; color: #f1f5f9; font-family: "Segoe UI", sans-serif; }
+            QFrame#Card { background-color: #131a26; border: 1px solid #1f2b3e; border-radius: 12px; }
+            QLabel#Caption { color: #64748b; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; }
+            QLineEdit, QComboBox {
+                background-color: #0d121b; color: #f1f5f9; border: 1px solid #223047;
+                border-radius: 8px; padding: 6px 10px; min-height: 20px; font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #131a26; color: #f1f5f9; border: 1px solid #223047;
+                selection-background-color: #1e3a5f;
+            }
+            QCheckBox { color: #cbd5e1; font-size: 12px; }
+            QPushButton#PriBtn {
+                background-color: #2563eb; color: #ffffff; border: none; border-radius: 8px;
+                padding: 7px 14px; font-size: 12px; font-weight: 700;
+            }
+            QPushButton#PriBtn:hover { background-color: #3b82f6; }
+            QPushButton#PriBtn:disabled { background-color: #1b2842; color: #64748b; }
+            QPushButton#SecBtn {
+                background-color: #1a2436; color: #e2e8f0; border: 1px solid #27364f;
+                border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600;
+            }
+            QPushButton#SecBtn:hover { background-color: #233149; }
+            """
+        )
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 14)
+        root.setSpacing(12)
+
+        hdr = QtWidgets.QLabel("INSTALL OR FIX EXISTING DOWNLOADED MODS")
+        hdr.setObjectName("Caption")
+        root.addWidget(hdr)
+
+        desc = QtWidgets.QLabel(
+            "Already downloaded numeric Workshop folders (like 1962761540) or dropped wrapped mods "
+            "into a game folder? This unwraps and structures them so the game detects every mod."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        root.addWidget(desc)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("Card")
+        form = QtWidgets.QFormLayout(card)
+        form.setContentsMargins(14, 14, 14, 14)
+        form.setSpacing(10)
+
+        src_row = QtWidgets.QHBoxLayout()
+        self.src_edit = QtWidgets.QLineEdit(str(initial_source))
+        src_btn = QtWidgets.QPushButton("Browse...")
+        src_btn.setObjectName("SecBtn")
+        src_btn.clicked.connect(self._browse_source)
+        src_row.addWidget(self.src_edit, stretch=1)
+        src_row.addWidget(src_btn)
+        form.addRow("Source Folder:", src_row)
+
+        self.game_combo = QtWidgets.QComboBox()
+        choices = [
+            (pid, lbl) for pid, lbl in list_preset_choices(custom_presets) if pid != "custom"
+        ]
+        self._preset_ids = [pid for pid, _ in choices]
+        for _pid, lbl in choices:
+            self.game_combo.addItem(lbl)
+        self.game_combo.currentIndexChanged.connect(self._on_game_changed)
+        form.addRow("Target Game:", self.game_combo)
+
+        dst_row = QtWidgets.QHBoxLayout()
+        self.dst_edit = QtWidgets.QLineEdit()
+        dst_btn = QtWidgets.QPushButton("Browse...")
+        dst_btn.setObjectName("SecBtn")
+        dst_btn.clicked.connect(self._browse_dest)
+        dst_row.addWidget(self.dst_edit, stretch=1)
+        dst_row.addWidget(dst_btn)
+        form.addRow("Game Mods Folder:", dst_row)
+
+        self.copy_chk = QtWidgets.QCheckBox(
+            "Copy files (keeps your original downloads safe; uncheck to move instead)"
+        )
+        self.copy_chk.setChecked(True)
+        form.addRow("", self.copy_chk)
+
+        root.addWidget(card)
+
+        self.status_lbl = QtWidgets.QLabel("Ready.")
+        self.status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11px;")
+        root.addWidget(self.status_lbl)
+
+        btns = QtWidgets.QHBoxLayout()
+        self.run_btn = QtWidgets.QPushButton("⚡ Install / Fix Mods Now")
+        self.run_btn.setObjectName("PriBtn")
+        self.run_btn.clicked.connect(self._on_run)
+        btns.addWidget(self.run_btn)
+        btns.addStretch(1)
+        close_btn = QtWidgets.QPushButton("Close")
+        close_btn.setObjectName("SecBtn")
+        close_btn.clicked.connect(self.reject)
+        btns.addWidget(close_btn)
+        root.addLayout(btns)
+
+        self._progress_sig.connect(self.status_lbl.setText)
+        self._finished_sig.connect(self._on_done)
+        self._error_sig.connect(self._on_err)
+
+        pick = initial_app_id if initial_app_id in self._preset_ids else (
+            "108600" if "108600" in self._preset_ids else ""
+        )
+        if pick:
+            self.game_combo.setCurrentIndex(self._preset_ids.index(pick))
+        self._on_game_changed(self.game_combo.currentIndex())
+        _apply_dark_titlebar(self)
+
+    def _browse_source(self) -> None:
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Source Folder Containing Downloaded Mods", self.src_edit.text().strip()
+        )
+        if chosen:
+            self.src_edit.setText(chosen)
+
+    def _browse_dest(self) -> None:
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Target Game Mods Folder", self.dst_edit.text().strip()
+        )
+        if chosen:
+            self.dst_edit.setText(chosen)
+
+    def _on_game_changed(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._preset_ids):
+            return
+        pid = self._preset_ids[idx]
+        _gname, detected_path, _preset = detect_game_mod_dir(pid, self._custom_presets)
+        if detected_path is not None:
+            self.dst_edit.setText(str(detected_path))
+
+    def _on_run(self) -> None:
+        if self._is_running:
+            return
+        src = Path(self.src_edit.text().strip())
+        dst = Path(self.dst_edit.text().strip())
+        if not src.is_dir():
+            QtWidgets.QMessageBox.warning(self, "Invalid Source", f"Folder not found:\n{src}")
+            return
+        if not str(dst).strip():
+            QtWidgets.QMessageBox.warning(self, "Missing Target", "Choose a target game mods folder.")
+            return
+
+        idx = self.game_combo.currentIndex()
+        pid = self._preset_ids[idx] if 0 <= idx < len(self._preset_ids) else ""
+        _gname, _dpath, preset = detect_game_mod_dir(pid, self._custom_presets)
+        strategy = preset.strategy if preset else ""
+        unwrap = preset.unwrap_subdirs if preset else ()
+        copy_mode = self.copy_chk.isChecked()
+
+        self._is_running = True
+        self.run_btn.setEnabled(False)
+        self.status_lbl.setText("Scanning and installing mods...")
+
+        def _worker() -> None:
+            try:
+                res = install_existing_folder_to_game(
+                    src,
+                    dst,
+                    app_id=pid,
+                    strategy=strategy,
+                    unwrap_subdirs=unwrap,
+                    copy_mode=copy_mode,
+                    progress_cb=self._progress_sig.emit,
+                )
+                self._finished_sig.emit(res)
+            except Exception as exc:
+                self._error_sig.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _on_done(self, res: dict) -> None:
+        self._is_running = False
+        self.run_btn.setEnabled(True)
+        installed = res.get("installed_folders", 0)
+        scanned = res.get("scanned", 0)
+        skipped = res.get("skipped", 0)
+        errors = res.get("errors", [])
+        self.status_lbl.setText(
+            f"Done! Installed {installed} mod folder(s) from {scanned} source item(s)."
+        )
+        msg = (
+            f"Scanned {scanned} folder(s)\n"
+            f"Installed game-ready mod folders: {installed}\n"
+            f"Already game-ready (skipped): {skipped}"
+        )
+        if errors:
+            msg += f"\nErrors ({len(errors)}): " + "; ".join(errors[:3])
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+        box.setWindowTitle("Game Mods Installed")
+        box.setText(msg)
+        open_btn = box.addButton("Open Game Mods Folder", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        box.addButton("OK", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() == open_btn and os.name == "nt":
+            os.startfile(self.dst_edit.text().strip())  # type: ignore[attr-defined]
+
+    @QtCore.Slot(str)
+    def _on_err(self, err: str) -> None:
+        self._is_running = False
+        self.run_btn.setEnabled(True)
+        self.status_lbl.setText(f"Error: {err}")
+        QtWidgets.QMessageBox.critical(self, "Install Failed", err)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -529,6 +824,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_scrolled_id: str | None = None
         self._batch_ranges: list[tuple[int, int]] = []
         self._custom_presets: dict[str, dict] = {}
+        self._recent_collections: list[dict] = []
+        self._known_download_dirs: list[str] = []
         self._preset_ids: list[str] = []
         self._suggested_preset_path: Path | None = None
         self._suggested_preset_code: str = ""
@@ -769,6 +1066,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.paste_btn.clicked.connect(self._on_paste_clicked)
         row1.addWidget(self.paste_btn)
 
+        self.recent_btn = QtWidgets.QPushButton("Recent ▾")
+        self.recent_btn.setObjectName("SecondaryBtn")
+        self.recent_btn.setToolTip("Reload previously fetched or downloaded collections")
+        self.recent_btn.clicked.connect(self._on_recent_clicked)
+        row1.addWidget(self.recent_btn)
+
         self.fetch_btn = QtWidgets.QPushButton("Fetch Info")
         self.fetch_btn.setObjectName("SecondaryBtn")
         self.fetch_btn.clicked.connect(self._on_fetch_clicked)
@@ -818,6 +1121,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.save_preset_btn.setToolTip("Save this folder as a reusable 1-click preset for any game")
         self.save_preset_btn.clicked.connect(self._on_save_preset_clicked)
         row2.addWidget(self.save_preset_btn)
+
+        self.fix_folder_btn = QtWidgets.QPushButton("Fix / Install Folder")
+        self.fix_folder_btn.setObjectName("SecondaryBtn")
+        self.fix_folder_btn.setToolTip(
+            "Unwrap or copy already-downloaded Workshop folders into a game's mods folder"
+        )
+        self.fix_folder_btn.clicked.connect(self._on_fix_folder_clicked)
+        row2.addWidget(self.fix_folder_btn)
 
         self.skip_chk = QtWidgets.QCheckBox("Skip existing")
         self.skip_chk.setObjectName("DarkCheck")
@@ -1205,6 +1516,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sound_chk.setChecked(True)
         self.sound_chk.toggled.connect(self._save_settings)
         eng_layout.addRow(self.sound_chk)
+
+        self.auto_setup_chk = QtWidgets.QCheckBox(
+            "Auto-configure detected game mods folder & Game-Ready layout on fetch"
+        )
+        self.auto_setup_chk.setObjectName("DarkCheck")
+        self.auto_setup_chk.setChecked(True)
+        self.auto_setup_chk.toggled.connect(self._save_settings)
+        eng_layout.addRow(self.auto_setup_chk)
+
+        self.steam_api_key_edit = QtWidgets.QLineEdit()
+        self.steam_api_key_edit.setObjectName("DarkInput")
+        self.steam_api_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.steam_api_key_edit.setFixedWidth(320)
+        self.steam_api_key_edit.setPlaceholderText(
+            "Optional (steamcommunity.com/dev/apikey) — resolves deps on 100+ mod packs"
+        )
+        self.steam_api_key_edit.editingFinished.connect(self._save_settings)
+        eng_layout.addRow(self._make_form_label("Steam Web API Key (optional):"), self.steam_api_key_edit)
 
         outer.addWidget(eng_card)
 
@@ -1757,16 +2086,30 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.retries_spin.setValue(data["max_retries"])
             if isinstance(data.get("play_sound"), bool):
                 self.sound_chk.setChecked(data["play_sound"])
+            if isinstance(data.get("auto_setup_game"), bool):
+                self.auto_setup_chk.setChecked(data["auto_setup_game"])
+            if isinstance(data.get("steam_api_key"), str):
+                self.steam_api_key_edit.setText(data["steam_api_key"].strip())
             if isinstance(data.get("last_url"), str):
                 self.url_edit.setText(data["last_url"])
             if isinstance(data.get("custom_presets"), dict):
                 self._custom_presets = data["custom_presets"]
+            if isinstance(data.get("recent_collections"), list):
+                self._recent_collections = [
+                    r for r in data["recent_collections"] if isinstance(r, dict)
+                ][:15]
+            if isinstance(data.get("known_download_dirs"), list):
+                self._known_download_dirs = [
+                    str(p) for p in data["known_download_dirs"] if isinstance(p, str) and p.strip()
+                ]
         finally:
             self._loading_settings = False
+        self._record_known_dir(str(Path.home() / "Downloads" / "WorkshopMods"))
+        self._record_known_dir(self.dest_edit.text().strip())
 
     def _current_layout_code(self) -> str:
         idx = max(0, self.layout_combo.currentIndex())
-        return LAYOUT_OPTIONS[idx][0] if idx < len(LAYOUT_OPTIONS) else "clean_name"
+        return LAYOUT_OPTIONS[idx][0] if idx < len(LAYOUT_OPTIONS) else "game_native"
 
     def _save_settings(self) -> None:
         if self._loading_settings:
@@ -1778,8 +2121,12 @@ class MainWindow(QtWidgets.QMainWindow):
             "batch_size": int(self.batch_spin.value()),
             "max_retries": int(self.retries_spin.value()),
             "play_sound": bool(self.sound_chk.isChecked()),
+            "auto_setup_game": bool(self.auto_setup_chk.isChecked()),
+            "steam_api_key": self.steam_api_key_edit.text().strip(),
             "last_url": self.url_edit.text().strip(),
             "custom_presets": self._custom_presets,
+            "recent_collections": self._recent_collections[:15],
+            "known_download_dirs": self._known_download_dirs[:25],
         }
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1903,16 +2250,20 @@ class MainWindow(QtWidgets.QMainWindow):
         idle = not self._is_busy
         self.url_edit.setEnabled(idle)
         self.paste_btn.setEnabled(idle)
+        self.recent_btn.setEnabled(idle)
         self.fetch_btn.setEnabled(idle)
         self.preset_combo.setEnabled(idle)
         self.dest_edit.setEnabled(idle)
         self.browse_btn.setEnabled(idle)
         self.save_preset_btn.setEnabled(idle)
+        self.fix_folder_btn.setEnabled(idle)
         self.skip_chk.setEnabled(idle)
         self.layout_combo.setEnabled(idle)
         self.batch_spin.setEnabled(idle)
         self.retries_spin.setEnabled(idle)
         self.sound_chk.setEnabled(idle)
+        self.auto_setup_chk.setEnabled(idle)
+        self.steam_api_key_edit.setEnabled(idle)
         self.use_login_chk.setEnabled(idle)
         self.username_edit.setEnabled(idle and self.use_login_chk.isChecked())
         self.password_edit.setEnabled(idle and self.use_login_chk.isChecked())
@@ -2109,8 +2460,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     chk.setCheckState(QtCore.Qt.CheckState.Unchecked)
                 elif mode == "updates":
                     low = item.status.lower()
-                    need = low not in ("installed", "done", "downloaded") and not low.startswith(
-                        "skipped"
+                    need = (
+                        not low.startswith("installed")
+                        and low not in ("done", "downloaded")
+                        and not low.startswith("skipped")
                     )
                     chk.setCheckState(
                         QtCore.Qt.CheckState.Checked if need else QtCore.Qt.CheckState.Unchecked
@@ -2126,12 +2479,28 @@ class MainWindow(QtWidgets.QMainWindow):
         lines = [
             f"# {self._current_result.title} (App ID: {self._current_result.app_id})",
             f"WorkshopItems={ids_csv}",
-            "",
-            *[f"{it.item_id}\t{clean_mod_title(it.title)}" for it in self._current_result.items],
         ]
+        if self._current_result.app_id == "108600":
+            dest_dir = Path(
+                self.dest_edit.text().strip() or str(Path.home() / "Downloads" / "WorkshopMods")
+            )
+            pz_ids: list[str] = []
+            seen_pz: set[str] = set()
+            if dest_dir.is_dir():
+                for folder in sorted(p for p in dest_dir.iterdir() if p.is_dir()):
+                    for mid in parse_pz_mod_ids(folder):
+                        if mid not in seen_pz:
+                            seen_pz.add(mid)
+                            pz_ids.append(mid)
+            if pz_ids:
+                lines.append(f"Mods={';'.join(pz_ids)}")
+        lines.append("")
+        lines.extend(
+            f"{it.item_id}\t{clean_mod_title(it.title)}" for it in self._current_result.items
+        )
         QtWidgets.QApplication.clipboard().setText("\n".join(lines))
         self.footer_status_label.setText(
-            f"Copied {len(self._current_result.items)} mod IDs & names to clipboard."
+            f"Copied {len(self._current_result.items)} mod IDs & config lines to clipboard."
         )
 
     def _on_fetch_clicked(self) -> None:
@@ -2151,9 +2520,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.footer_status_label.setText("Fetching collection details from Steam...")
         self._refresh_controls()
 
+        api_key = self.steam_api_key_edit.text().strip()
+
         def _worker() -> None:
             try:
-                res = resolve_input(raw_input, progress_cb=self.signals.status_changed.emit)
+                res = resolve_input(
+                    raw_input,
+                    progress_cb=self.signals.status_changed.emit,
+                    api_key=api_key,
+                )
                 self.signals.fetch_succeeded.emit(raw_input, res, True)
             except Exception as exc:
                 self.signals.worker_failed.emit(str(exc))
@@ -2245,13 +2620,16 @@ class MainWindow(QtWidgets.QMainWindow):
             existing_result is None or self._loaded_url_key != raw_input
         )
         retry_ids = set(self._failed_ids)
+        api_key = self.steam_api_key_edit.text().strip()
 
         def _worker() -> None:
             try:
                 result = existing_result
                 if needs_resolve or result is None:
                     result = resolve_input(
-                        raw_input, progress_cb=self.signals.status_changed.emit
+                        raw_input,
+                        progress_cb=self.signals.status_changed.emit,
+                        api_key=api_key,
                     )
                     self.signals.fetch_succeeded.emit(raw_input, result, False)
 
@@ -2262,16 +2640,38 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     target_items = list(result.items)
 
-                _gname, _dpath, preset = detect_game_mod_dir(
+                _gname, detected_path, preset = detect_game_mod_dir(
                     result.app_id, self._custom_presets
                 )
                 unwrap = preset.unwrap_subdirs if preset else ()
+                strategy = preset.strategy if preset else ""
+
+                effective_dest = dest_dir
+                effective_layout = layout_code
+                default_dest_norm = os.path.normcase(
+                    os.path.normpath(str(Path.home() / "Downloads" / "WorkshopMods"))
+                )
+                cur_dest_norm = os.path.normcase(os.path.normpath(str(dest_dir)))
+                if (
+                    self.auto_setup_chk.isChecked()
+                    and detected_path is not None
+                    and preset is not None
+                    and cur_dest_norm == default_dest_norm
+                ):
+                    effective_dest = detected_path
+                    effective_layout = preset.default_layout
+
+                search_dirs: list[Path] = [Path(p) for p in self._known_download_dirs]
+                default_dl = Path.home() / "Downloads" / "WorkshopMods"
+                search_dirs.append(default_dl)
+                search_dirs.append(dest_dir)
+                search_dirs.extend(find_steam_libraries())
 
                 summary = self.runner.download_items(
                     app_id=result.app_id,
                     items=target_items,
-                    dest_dir=dest_dir,
-                    layout=layout_code,
+                    dest_dir=effective_dest,
+                    layout=effective_layout,
                     skip_existing=(
                         False if (retry_only or explicit_items is not None) else skip_existing
                     ),
@@ -2281,6 +2681,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     password=password,
                     unwrap_subdirs=unwrap,
                     all_items_for_collision=result.items,
+                    strategy=strategy,
+                    local_search_dirs=search_dirs,
                 )
                 self.signals.download_finished.emit(summary)
             except Exception as exc:
@@ -2319,6 +2721,8 @@ class MainWindow(QtWidgets.QMainWindow):
             elif state == "update_available":
                 updates_cnt += 1
                 self._set_item_status(item.item_id, "Update available")
+            elif state == "empty_corrupted":
+                self._set_item_status(item.item_id, "Empty / Corrupted")
             else:
                 self._set_item_status(item.item_id, "Queued")
         self._update_collection_banner(installed_cnt, updates_cnt)
@@ -2374,6 +2778,8 @@ class MainWindow(QtWidgets.QMainWindow):
             c2 = QtWidgets.QTableWidgetItem(item.item_id)
 
             display_name = clean_mod_title(item.title) or item.title
+            if item.is_dependency:
+                display_name = f"{display_name} [Dep]"
             c3 = QtWidgets.QTableWidgetItem(display_name)
             if display_name != item.title:
                 c3.setToolTip(f"Original Steam title: {item.title}")
@@ -2419,12 +2825,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self._current_layout_code(),
         )
         sync_code = compute_sync_code(self._current_result.items, status_map)
+        missing_deps = audit_installed_dependencies(dest_dir, self._current_result.app_id)
         dlg = SyncCheckDialog(
             self,
             self._current_result,
             status_map,
             self._failed_reasons,
             sync_code,
+            dest_dir=dest_dir,
+            missing_deps=missing_deps,
         )
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.fix_items:
             self._start_download(
@@ -2463,7 +2872,8 @@ class MainWindow(QtWidgets.QMainWindow):
             ready = sum(
                 1
                 for it in slice_items
-                if it.status.lower() in ("done", "downloaded", "installed")
+                if it.status.lower() in ("done", "downloaded")
+                or it.status.lower().startswith("installed")
                 or it.status.lower().startswith("skipped")
             )
             ratio = ready / max(1, len(slice_items))
@@ -2473,7 +2883,7 @@ class MainWindow(QtWidgets.QMainWindow):
     @staticmethod
     def _color_for_status(status: str) -> str:
         low = status.lower()
-        if low in ("done", "downloaded", "installed"):
+        if low in ("done", "downloaded") or low.startswith("installed"):
             return "#34d399"
         if low.startswith("skipped"):
             return "#60a5fa"
@@ -2487,18 +2897,27 @@ class MainWindow(QtWidgets.QMainWindow):
             or "update)" in low
         ):
             return "#fbbf24"
-        if low.startswith("failed") or low.startswith("stopped"):
+        if low.startswith("failed") or low.startswith("stopped") or low.startswith("empty"):
             return "#fb7185"
         return "#94a3b8"
 
     @staticmethod
     def _bucket_for_status(status: str) -> str:
         low = status.lower()
-        if low in ("done", "downloaded", "installed") or low.startswith("skipped"):
+        if (
+            low in ("done", "downloaded")
+            or low.startswith("installed")
+            or low.startswith("skipped")
+        ):
             return "DONE"
         if low.startswith("downloading") or low.startswith("retry"):
             return "ACTIVE"
-        if low.startswith("failed") or low.startswith("stopped") or low.startswith("timeout"):
+        if (
+            low.startswith("failed")
+            or low.startswith("stopped")
+            or low.startswith("timeout")
+            or low.startswith("empty")
+        ):
             return "FAILED"
         return "QUEUED"
 
@@ -2627,7 +3046,8 @@ class MainWindow(QtWidgets.QMainWindow):
         downloaded = sum(
             1
             for it in items
-            if it.status.lower() in ("done", "downloaded", "installed")
+            if it.status.lower() in ("done", "downloaded")
+            or it.status.lower().startswith("installed")
             or it.status.lower().startswith("skipped")
         )
         updates = sum(1 for it in items if it.status.lower().startswith("update"))
@@ -2661,19 +3081,126 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.breakdown_values["batch"].setText("—")
 
+    def _record_known_dir(self, path_str: str) -> None:
+        clean = (path_str or "").strip()
+        if not clean:
+            return
+        norm = os.path.normcase(os.path.normpath(clean))
+        for existing in self._known_download_dirs:
+            if os.path.normcase(os.path.normpath(existing)) == norm:
+                return
+        self._known_download_dirs.insert(0, clean)
+        self._known_download_dirs = self._known_download_dirs[:25]
+
+    def _record_collection(self, raw_input: str, result: CollectionResult, dest_dir: str) -> None:
+        url = (
+            raw_input.strip()
+            if "steamcommunity.com" in raw_input
+            else f"https://steamcommunity.com/sharedfiles/filedetails/?id={result.source_id}"
+        )
+        entry = {
+            "source_id": result.source_id,
+            "url": url,
+            "title": result.title,
+            "app_id": result.app_id,
+            "item_count": len(result.items),
+            "last_dest_dir": dest_dir,
+        }
+        self._recent_collections = [
+            entry,
+            *[
+                r
+                for r in self._recent_collections
+                if str(r.get("source_id") or "") != result.source_id
+            ],
+        ][:15]
+        self._record_known_dir(dest_dir)
+        self._save_settings()
+
+    def _on_recent_clicked(self) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #131a26; color: #f1f5f9; border: 1px solid #26354d; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1e3a5f; }"
+            "QMenu::item:disabled { color: #64748b; }"
+        )
+        if not self._recent_collections:
+            empty_act = menu.addAction("No recent collections yet")
+            empty_act.setEnabled(False)
+        else:
+            for rec in self._recent_collections:
+                title = str(rec.get("title") or rec.get("source_id") or "Collection")
+                cnt = rec.get("item_count", 0)
+                aid = rec.get("app_id", "")
+                act = menu.addAction(f"{title}  ({cnt} mods · App {aid})")
+                act.setData(rec)
+        chosen = menu.exec(
+            self.recent_btn.mapToGlobal(QtCore.QPoint(0, self.recent_btn.height()))
+        )
+        if chosen is not None and chosen.data():
+            rec = chosen.data()
+            self.url_edit.setText(str(rec.get("url") or rec.get("source_id") or ""))
+            self._on_fetch_clicked()
+
+    def _on_fix_folder_clicked(self) -> None:
+        if self._is_busy:
+            return
+        default_dl = Path.home() / "Downloads" / "WorkshopMods"
+        cur_dest = Path(self.dest_edit.text().strip() or str(default_dl))
+        initial_src = (
+            default_dl
+            if default_dl.is_dir() and any(p.is_dir() for p in default_dl.iterdir())
+            else cur_dest
+        )
+        initial_app = self._current_result.app_id if self._current_result else ""
+        dlg = InstallToGameDialog(
+            self,
+            self._custom_presets,
+            initial_source=initial_src,
+            initial_app_id=initial_app,
+        )
+        dlg.exec()
+        self._refresh_local_statuses()
+
+    def _try_auto_configure_game(self, app_id: str) -> str:
+        if not self.auto_setup_chk.isChecked():
+            return ""
+        game_name, detected_path, preset = detect_game_mod_dir(app_id, self._custom_presets)
+        if not detected_path or not preset:
+            return ""
+        default_norm = os.path.normcase(
+            os.path.normpath(str(Path.home() / "Downloads" / "WorkshopMods"))
+        )
+        cur_norm = os.path.normcase(os.path.normpath(self.dest_edit.text().strip() or ""))
+        if cur_norm not in ("", default_norm):
+            return ""
+        self._loading_settings = True
+        self.dest_edit.setText(str(detected_path))
+        if preset.default_layout in CODE_TO_INDEX:
+            self.layout_combo.setCurrentIndex(CODE_TO_INDEX[preset.default_layout])
+        if preset.app_id in self._preset_ids:
+            self.preset_combo.setCurrentIndex(self._preset_ids.index(preset.app_id))
+        self._loading_settings = False
+        self._save_settings()
+        return f"Auto-configured for {game_name} → {detected_path}"
+
     @QtCore.Slot(str, object, bool)
     def _on_fetch_succeeded(
         self, raw_input: str, result: CollectionResult, standalone: bool
     ) -> None:
         self._loaded_url_key = raw_input
+        self._record_known_dir(self.dest_edit.text().strip())
         self._populate_table(result)
+        auto_msg = self._try_auto_configure_game(result.app_id)
+        self._record_collection(raw_input, result, self.dest_edit.text().strip())
         if standalone:
             self._is_busy = False
             self._refresh_local_statuses()
             self._update_suggested_preset_banner()
             self._set_status_pill("Ready", "done")
             self.footer_status_label.setText(
-                f"Loaded {len(result.items)} mod(s). Ready to download."
+                auto_msg or f"Loaded {len(result.items)} mod(s). Ready to download."
             )
             self._refresh_controls()
 

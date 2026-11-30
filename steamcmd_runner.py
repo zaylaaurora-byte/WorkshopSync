@@ -13,7 +13,9 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -245,10 +247,45 @@ def build_runscript(
 
 
 def _dir_has_files(path: Path) -> bool:
-    try:
-        return path.is_dir() and any(path.iterdir())
-    except OSError:
+    """Return True only if `path` is a directory containing at least one non-empty file."""
+    if not path.is_dir():
         return False
+    stack: list[Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if entry.stat(follow_symlinks=False).st_size > 0:
+                                return True
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def prune_empty_dirs(dest_dir: Path) -> int:
+    """Remove empty or 0-byte mod folders inside `dest_dir` and return count removed."""
+    dest_dir = Path(dest_dir)
+    if not dest_dir.is_dir():
+        return 0
+    removed = 0
+    try:
+        children = list(dest_dir.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        if not child.is_dir() or child.name.startswith(".") or child.name.startswith("_"):
+            continue
+        if not _dir_has_files(child):
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def _move_mod_directory(src: Path, dst: Path) -> None:
@@ -398,7 +435,29 @@ def check_items_local_status(
             dest_override=dest_map.get(it.item_id),
         )
         if not paths:
-            results[it.item_id] = ("missing", [])
+            empty_cands: list[Path] = []
+            entry = manifest.get(it.item_id)
+            if entry and isinstance(entry.get("paths"), list):
+                for raw_rel in entry["paths"]:
+                    if isinstance(raw_rel, str) and raw_rel.strip():
+                        p = Path(raw_rel)
+                        if not p.is_absolute():
+                            p = dest_dir / p
+                        if p.is_dir() and not _dir_has_files(p):
+                            empty_cands.append(p)
+            if not empty_cands:
+                for cand in (
+                    dest_map.get(it.item_id),
+                    SteamCMDRunner.item_destination(dest_dir, app_id, it, layout),
+                    SteamCMDRunner.item_destination(dest_dir, app_id, it, "id"),
+                ):
+                    if cand is not None and cand.is_dir() and not _dir_has_files(cand):
+                        empty_cands.append(cand)
+                        break
+            if empty_cands:
+                results[it.item_id] = ("empty_corrupted", empty_cands)
+            else:
+                results[it.item_id] = ("missing", [])
             continue
         entry = manifest.get(it.item_id, {})
         local_updated = int(entry.get("time_updated") or 0)
@@ -439,34 +498,541 @@ def delete_installed_mod(dest_dir: Path, item_id: str, paths: Sequence[Path]) ->
         save_manifest(dest_dir, manifest)
 
 
+def audit_installed_dependencies(dest_dir: Path, app_id: str) -> list[dict[str, object]]:
+    """Audit locally installed mods in `dest_dir` for missing declared dependencies."""
+    dest_dir = Path(dest_dir)
+    if not dest_dir.is_dir():
+        return []
+
+    missing: list[dict[str, object]] = []
+
+    if str(app_id).strip() == "108600":
+        installed_ids: set[str] = set()
+        required_map: dict[str, tuple[str, list[str]]] = {}  # norm_id -> (raw_id, [required_by])
+
+        try:
+            info_files = list(dest_dir.rglob("mod.info"))
+        except OSError:
+            info_files = []
+
+        parsed_entries: list[tuple[str, list[str], list[str]]] = []
+        for info_file in info_files:
+            try:
+                rel_parts = info_file.relative_to(dest_dir).parts
+            except ValueError:
+                rel_parts = ()
+            mod_label = rel_parts[0] if rel_parts else info_file.parent.name
+            ids_here: list[str] = []
+            reqs_here: list[str] = []
+            try:
+                lines = info_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                stripped = line.strip()
+                low = stripped.lower()
+                if low.startswith("id="):
+                    val = stripped.split("=", 1)[1].strip().lstrip("\\/")
+                    if val:
+                        ids_here.append(val)
+                        installed_ids.add(val.lower())
+                elif low.startswith("require="):
+                    raw_reqs = stripped.split("=", 1)[1]
+                    for tok in re.split(r"[,;]+", raw_reqs):
+                        req_val = tok.strip().lstrip("\\/")
+                        if req_val:
+                            reqs_here.append(req_val)
+            parsed_entries.append((mod_label, ids_here, reqs_here))
+
+        for mod_label, _ids, reqs in parsed_entries:
+            for req_raw in reqs:
+                norm = req_raw.lower()
+                if norm not in installed_ids:
+                    if norm not in required_map:
+                        required_map[norm] = (req_raw, [mod_label])
+                    elif mod_label not in required_map[norm][1]:
+                        required_map[norm][1].append(mod_label)
+
+        for _norm, (raw_req, req_by) in sorted(required_map.items()):
+            missing.append(
+                {
+                    "dep_id": raw_req,
+                    "required_by": req_by,
+                    "workshop_id": "",
+                    "search_url": (
+                        "https://steamcommunity.com/workshop/browse/?appid=108600&searchtext="
+                        + urllib.parse.quote(raw_req)
+                    ),
+                }
+            )
+        return missing
+
+    if str(app_id).strip() == "294100":
+        installed_pkgs: set[str] = set()
+        pending_deps: dict[str, tuple[str, str, list[str]]] = {}  # pkg_low -> (display, ws_id, [req_by])
+
+        try:
+            about_files = [p / "About" / "About.xml" for p in dest_dir.iterdir() if p.is_dir()]
+        except OSError:
+            about_files = []
+
+        parsed_xmls: list[tuple[str, list[tuple[str, str, str]]]] = []
+        for about_xml in about_files:
+            if not about_xml.is_file():
+                continue
+            try:
+                tree = ET.parse(about_xml)
+                root = tree.getroot()
+            except Exception:
+                continue
+            mod_name = (root.findtext("name") or about_xml.parent.parent.name).strip()
+            pkg_id = (root.findtext("packageId") or "").strip()
+            if pkg_id:
+                installed_pkgs.add(pkg_id.lower())
+            deps_here: list[tuple[str, str, str]] = []
+            deps_el = root.find("modDependencies")
+            if deps_el is not None:
+                for li in deps_el.findall("li"):
+                    dep_pkg = (li.findtext("packageId") or "").strip()
+                    disp = (li.findtext("displayName") or dep_pkg).strip()
+                    ws_url = (li.findtext("steamWorkshopUrl") or "").strip()
+                    m_ws = re.search(r"[?&]id=(\d+)", ws_url)
+                    ws_id = m_ws.group(1) if m_ws else ""
+                    if dep_pkg:
+                        deps_here.append((dep_pkg, disp, ws_id))
+            parsed_xmls.append((mod_name, deps_here))
+
+        for mod_name, deps_here in parsed_xmls:
+            for dep_pkg, disp, ws_id in deps_here:
+                low = dep_pkg.lower()
+                if low not in installed_pkgs:
+                    if low not in pending_deps:
+                        pending_deps[low] = (disp or dep_pkg, ws_id, [mod_name])
+                    else:
+                        old_disp, old_ws, req_by = pending_deps[low]
+                        if mod_name not in req_by:
+                            req_by.append(mod_name)
+                        if not old_ws and ws_id:
+                            pending_deps[low] = (old_disp, ws_id, req_by)
+
+        for _low, (disp, ws_id, req_by) in sorted(pending_deps.items()):
+            url = (
+                f"https://steamcommunity.com/sharedfiles/filedetails/?id={ws_id}"
+                if ws_id
+                else "https://steamcommunity.com/workshop/browse/?appid=294100&searchtext="
+                + urllib.parse.quote(disp)
+            )
+            missing.append(
+                {
+                    "dep_id": disp,
+                    "required_by": req_by,
+                    "workshop_id": ws_id,
+                    "search_url": url,
+                }
+            )
+        return missing
+
+    return missing
+
+
+def _copy_mod_directory(src: Path, dst: Path) -> None:
+    """Copy mod directory `src` into `dst`, replacing any prior `dst` cleanly."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dst.resolve():
+        return
+    if dst.exists():
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    shutil.copytree(str(src), str(dst))
+
+
+def _transfer_mod_directory(src: Path, dst: Path, copy_only: bool = False) -> None:
+    if copy_only:
+        _copy_mod_directory(src, dst)
+    else:
+        _move_mod_directory(src, dst)
+
+
+def _is_pz_mod_root(directory: Path) -> bool:
+    """Return True if `directory` is a Project Zomboid B41 or B42 mod folder."""
+    if not directory.is_dir():
+        return False
+    if (directory / "mod.info").is_file():
+        return True
+    try:
+        for child in directory.iterdir():
+            if not child.is_dir():
+                continue
+            low = child.name.lower()
+            if (low == "common" or low.startswith("42")) and (child / "mod.info").is_file():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _find_pz_mod_roots(root: Path, max_depth: int = 4) -> list[Path]:
+    """Recursively locate Project Zomboid mod roots without splitting 42/ or common/."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth or not cur.is_dir():
+            return
+        if depth > 0 and _is_pz_mod_root(cur):
+            key = str(cur).lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(cur)
+            return
+        try:
+            children = sorted((p for p in cur.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            _walk(child, depth + 1)
+
+    if _is_pz_mod_root(root):
+        return [root]
+    _walk(root, 0)
+    return found
+
+
+def parse_pz_mod_ids(mod_root: Path) -> list[str]:
+    """Extract `id=...` values from `mod.info` files inside a PZ mod root."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    candidates = [mod_root / "mod.info"]
+    try:
+        for child in mod_root.iterdir():
+            if child.is_dir() and (child.name.lower() == "common" or child.name.startswith("42")):
+                candidates.append(child / "mod.info")
+    except OSError:
+        pass
+
+    for info_file in candidates:
+        if not info_file.is_file():
+            continue
+        try:
+            for line in info_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("id="):
+                    mod_id = stripped.split("=", 1)[1].strip()
+                    if mod_id and mod_id not in seen:
+                        seen.add(mod_id)
+                        ids.append(mod_id)
+        except OSError:
+            continue
+    return ids
+
+
+def _install_paradox_mod(
+    staged_mod: Path,
+    dest_dir: Path,
+    item_id: str,
+    copy_only: bool = False,
+) -> list[Path]:
+    """Install a Paradox Interactive mod folder and generate `<item_id>.mod` descriptor."""
+    target_dir = dest_dir / item_id
+    _transfer_mod_directory(staged_mod, target_dir, copy_only=copy_only)
+
+    desc_path = target_dir / "descriptor.mod"
+    if desc_path.is_file():
+        text = desc_path.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = f'name="Workshop Mod {item_id}"\n'
+
+    lines = [ln for ln in text.splitlines() if not ln.strip().lower().startswith("path=")]
+    lines.append(f'path="mod/{item_id}"')
+    out_mod = dest_dir / f"{item_id}.mod"
+    out_mod.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return [target_dir, out_mod]
+
+
+_GENERIC_MOD_MARKERS = (
+    "About/About.xml",
+    "mod.info",
+    "SubModule.xml",
+    "addon.json",
+    "meta.cpp",
+    "mod.cpp",
+    "manifest.json",
+    "info.json",
+)
+
+
+def _has_generic_mod_marker(directory: Path) -> bool:
+    for rel in _GENERIC_MOD_MARKERS:
+        if (directory / rel).exists():
+            return True
+    return False
+
+
 def _move_game_native_mod(
     staged_mod: Path,
     dest_dir: Path,
     fallback_dst: Path,
     unwrap_subdirs: Sequence[str],
+    app_id: str = "",
+    item_id: str = "",
+    strategy: str = "",
+    copy_only: bool = False,
 ) -> list[Path]:
-    """Unwrap native mod subfolders (e.g. Project Zomboid's `mods/*`) into `dest_dir`."""
+    """Install a mod using game-native structure so the target game recognizes it immediately."""
+    eff_strategy = strategy or ("pz_mods" if app_id == "108600" else "unwrap_or_clean")
+
+    # 1. Project Zomboid B41 / B42
+    if eff_strategy == "pz_mods" or app_id == "108600":
+        pz_roots = _find_pz_mod_roots(staged_mod)
+        if pz_roots:
+            installed_paths: list[Path] = []
+            for mod_root in pz_roots:
+                folder_name = (
+                    sanitize_folder_name(fallback_dst.name, max_len=120)
+                    if mod_root == staged_mod
+                    else sanitize_folder_name(mod_root.name, max_len=120)
+                )
+                target = dest_dir / folder_name
+                _transfer_mod_directory(mod_root, target, copy_only=copy_only)
+                installed_paths.append(target)
+            if not copy_only and staged_mod.exists() and staged_mod not in installed_paths:
+                shutil.rmtree(staged_mod, ignore_errors=True)
+            return installed_paths
+
+    # 2. Paradox Interactive (Stellaris, HOI4, CK3, EU4, Victoria 3)
+    if eff_strategy == "paradox_mod" or app_id in {"281990", "394360", "236850", "1158310", "529340"}:
+        effective_id = item_id or fallback_dst.name
+        return _install_paradox_mod(staged_mod, dest_dir, effective_id, copy_only=copy_only)
+
+    # 3. Single-file package mods (L4D2 .vpk, tModLoader .tmod, GMod .gma)
+    pkg_exts = {".vpk", ".tmod", ".gma"}
+    try:
+        root_pkgs = [
+            p for p in staged_mod.iterdir() if p.is_file() and p.suffix.lower() in pkg_exts
+        ]
+    except OSError:
+        root_pkgs = []
+    if eff_strategy == "single_file" or root_pkgs:
+        if not root_pkgs:
+            # Also check one level down
+            try:
+                root_pkgs = [
+                    p
+                    for sub in staged_mod.iterdir()
+                    if sub.is_dir()
+                    for p in sub.iterdir()
+                    if p.is_file() and p.suffix.lower() in pkg_exts
+                ]
+            except OSError:
+                root_pkgs = []
+        if root_pkgs:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            installed_files: list[Path] = []
+            for pkg in root_pkgs:
+                dst_file = dest_dir / pkg.name
+                if copy_only:
+                    shutil.copy2(str(pkg), str(dst_file))
+                else:
+                    shutil.move(str(pkg), str(dst_file))
+                installed_files.append(dst_file)
+            if not copy_only:
+                shutil.rmtree(staged_mod, ignore_errors=True)
+            return installed_files
+
+    # 4. Generic unwrap (RimWorld, Cities: Skylines, Arma 3, Bannerlord, Kenshi, any Steam game)
     unwrapped_sources: list[Path] = []
-    for sub_name in unwrap_subdirs:
-        sub_dir = staged_mod / sub_name
-        if sub_dir.is_dir():
-            children = [p for p in sub_dir.iterdir() if p.is_dir()]
-            if children:
-                unwrapped_sources.extend(children)
+    probe_subdirs = list(dict.fromkeys([*unwrap_subdirs, "mods", "Mods", "addons", "Addons"]))
+    if not _has_generic_mod_marker(staged_mod):
+        for sub_name in probe_subdirs:
+            sub_dir = staged_mod / sub_name
+            if sub_dir.is_dir():
+                children = [p for p in sub_dir.iterdir() if p.is_dir()]
+                if children:
+                    unwrapped_sources.extend(children)
+        # If staged_mod contains a single inner folder that holds mod markers, unwrap it
+        if not unwrapped_sources:
+            try:
+                top_dirs = [p for p in staged_mod.iterdir() if p.is_dir()]
+                top_files = [p for p in staged_mod.iterdir() if p.is_file()]
+                if len(top_dirs) == 1 and not top_files and _has_generic_mod_marker(top_dirs[0]):
+                    unwrapped_sources = [top_dirs[0]]
+            except OSError:
+                pass
 
     if not unwrapped_sources:
-        _move_mod_directory(staged_mod, fallback_dst)
+        _transfer_mod_directory(staged_mod, fallback_dst, copy_only=copy_only)
         return [fallback_dst]
 
-    installed_paths: list[Path] = []
+    installed_paths = []
     for child in unwrapped_sources:
         target = dest_dir / sanitize_folder_name(child.name, max_len=120)
-        _move_mod_directory(child, target)
+        _transfer_mod_directory(child, target, copy_only=copy_only)
         installed_paths.append(target)
 
-    # Clean leftover wrapper directory in staging
-    shutil.rmtree(staged_mod, ignore_errors=True)
+    if not copy_only:
+        shutil.rmtree(staged_mod, ignore_errors=True)
     return installed_paths
+
+
+def install_existing_folder_to_game(
+    source_dir: Path,
+    dest_dir: Path,
+    app_id: str,
+    strategy: str = "",
+    unwrap_subdirs: Sequence[str] = (),
+    copy_mode: bool = True,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Scan an existing downloads folder and install/unwrap every mod into `dest_dir` ready for the game."""
+    source_dir = Path(source_dir)
+    dest_dir = Path(dest_dir)
+    if not source_dir.is_dir():
+        raise RuntimeError(f"Source folder does not exist: {source_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    same_dir = source_dir.resolve() == dest_dir.resolve()
+    effective_copy = False if same_dir else copy_mode
+    eff_strategy = strategy or ("pz_mods" if app_id == "108600" else "unwrap_or_clean")
+
+    entries = sorted((p for p in source_dir.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+    manifest = load_manifest(dest_dir)
+    scanned = 0
+    installed_folders = 0
+    skipped = 0
+    errors: list[str] = []
+
+    for idx, entry in enumerate(entries, start=1):
+        if entry.name.startswith("_") or entry.name.startswith("."):
+            continue
+        scanned += 1
+        if progress_cb:
+            progress_cb(f"Processing ({idx}/{len(entries)}): {entry.name}")
+
+        # If repairing in-place inside dest_dir, leave already-valid mod roots untouched
+        if same_dir:
+            if (eff_strategy == "pz_mods" and _is_pz_mod_root(entry)) or (
+                eff_strategy != "pz_mods" and _has_generic_mod_marker(entry)
+            ):
+                skipped += 1
+                continue
+
+        # Extract trailing [ID] or numeric folder name for manifest tracking
+        item_id = entry.name if entry.name.isdigit() else ""
+        if not item_id and entry.name.endswith("]") and "[" in entry.name:
+            cand = entry.name.rsplit("[", 1)[-1].rstrip("]").strip()
+            if cand.isdigit():
+                item_id = cand
+
+        fallback_name = sanitize_folder_name(clean_mod_title(entry.name)) or entry.name
+        fallback_dst = dest_dir / fallback_name
+
+        try:
+            paths = _move_game_native_mod(
+                entry,
+                dest_dir,
+                fallback_dst,
+                unwrap_subdirs=unwrap_subdirs,
+                app_id=app_id,
+                item_id=item_id or entry.name,
+                strategy=eff_strategy,
+                copy_only=effective_copy,
+            )
+            installed_folders += len(paths)
+            if item_id:
+                rel_paths: list[str] = []
+                for p in paths:
+                    try:
+                        rel_paths.append(str(p.relative_to(dest_dir)))
+                    except ValueError:
+                        rel_paths.append(str(p))
+                existing_meta = manifest.get(item_id, {})
+                manifest[item_id] = {
+                    "title": existing_meta.get("title") or entry.name,
+                    "clean_name": existing_meta.get("clean_name") or fallback_name,
+                    "app_id": app_id,
+                    "time_updated": existing_meta.get("time_updated", 0),
+                    "layout": "game_native",
+                    "paths": rel_paths,
+                }
+        except OSError as exc:
+            errors.append(f"{entry.name}: {exc}")
+
+    if manifest:
+        save_manifest(dest_dir, manifest)
+
+    return {
+        "scanned": scanned,
+        "installed_folders": installed_folders,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def find_local_cached_mod(
+    search_dirs: Sequence[Path],
+    dest_dir: Path,
+    app_id: str,
+    item: WorkshopItem,
+    manifest_cache: dict[str, dict[str, dict]] | None = None,
+) -> Path | None:
+    """Locate an already-downloaded copy of `item` in prior download or Steam folders."""
+    try:
+        dest_resolved = str(Path(dest_dir).resolve()).lower()
+    except OSError:
+        dest_resolved = str(dest_dir).lower()
+
+    effective_app_id = item.app_id or app_id
+    clean_title = sanitize_folder_name(clean_mod_title(item.title))
+    name_with_id = f"{clean_title} [{item.item_id}]"
+    seen_dirs: set[str] = {dest_resolved}
+
+    for raw_dir in search_dirs:
+        sdir = Path(raw_dir)
+        if not sdir.is_dir():
+            continue
+        try:
+            key = str(sdir.resolve()).lower()
+        except OSError:
+            key = str(sdir).lower()
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+
+        if manifest_cache is not None:
+            if key not in manifest_cache:
+                manifest_cache[key] = load_manifest(sdir)
+            s_manifest = manifest_cache[key]
+        else:
+            s_manifest = load_manifest(sdir)
+
+        m_entry = s_manifest.get(item.item_id)
+        if m_entry:
+            local_updated = int(m_entry.get("time_updated") or 0)
+            if local_updated > 0 and item.time_updated > local_updated:
+                continue
+            for raw_rel in m_entry.get("paths") or []:
+                if not isinstance(raw_rel, str) or not raw_rel.strip():
+                    continue
+                cand = Path(raw_rel)
+                if not cand.is_absolute():
+                    cand = sdir / cand
+                if _dir_has_files(cand):
+                    # Only reuse single-folder cached entries via manifest if not already unwrapped multi-root
+                    if len(m_entry.get("paths") or []) == 1:
+                        return cand
+
+        candidates = [
+            sdir / item.item_id,
+            sdir / "steamapps" / "workshop" / "content" / effective_app_id / item.item_id,
+            sdir / clean_title,
+            sdir / name_with_id,
+        ]
+        for cand in candidates:
+            if _dir_has_files(cand):
+                return cand
+    return None
 
 
 class SteamCMDRunner:
@@ -704,6 +1270,8 @@ class SteamCMDRunner:
         unwrap_subdirs: Sequence[str] = (),
         update_outdated: bool = True,
         all_items_for_collision: Sequence[WorkshopItem] | None = None,
+        strategy: str = "",
+        local_search_dirs: Sequence[Path] = (),
     ) -> DownloadSummary:
         """Download all given Workshop items in batches with live telemetry and retries."""
         self.reset_cancel()
@@ -726,9 +1294,18 @@ class SteamCMDRunner:
 
         manifest = load_manifest(dest_dir)
         effective_unwrap = tuple(unwrap_subdirs) or (("mods",) if app_id == "108600" else ())
+        effective_strategy = strategy or ("pz_mods" if app_id == "108600" else "unwrap_or_clean")
 
         pending_ids: list[str] = []
         skipped_count = 0
+        downloaded_count = 0
+        reused_count = 0
+        session_completed_bytes = 0
+        session_start = time.monotonic()
+        failed_ids_live: set[str] = set()
+        manifest_cache: dict[str, dict[str, dict]] = {}
+        pre_manifest_dirty = False
+
         for item in items:
             target = dest_map[item.item_id]
             existing_paths = resolve_installed_paths(
@@ -749,17 +1326,72 @@ class SteamCMDRunner:
             if skip_existing and existing_paths and not needs_update:
                 skipped_count += 1
                 self.on_item_status(item.item_id, "Installed")
-            elif needs_update and skip_existing:
+                continue
+
+            if skip_existing and local_search_dirs and not self._cancel_event.is_set():
+                cached_src = find_local_cached_mod(
+                    local_search_dirs,
+                    dest_dir,
+                    app_id,
+                    item,
+                    manifest_cache=manifest_cache,
+                )
+                if cached_src is not None:
+                    try:
+                        if layout == "game_native":
+                            installed_paths = _move_game_native_mod(
+                                cached_src,
+                                dest_dir,
+                                target,
+                                effective_unwrap,
+                                app_id=item.app_id or app_id,
+                                item_id=item.item_id,
+                                strategy=effective_strategy,
+                                copy_only=True,
+                            )
+                        else:
+                            _copy_mod_directory(cached_src, target)
+                            installed_paths = [target]
+                        rel_paths: list[str] = []
+                        for p in installed_paths:
+                            try:
+                                rel_paths.append(str(p.relative_to(dest_dir)))
+                            except ValueError:
+                                rel_paths.append(str(p))
+                        manifest[item.item_id] = {
+                            "title": item.title,
+                            "clean_name": clean_mod_title(item.title),
+                            "app_id": item.app_id or app_id,
+                            "time_updated": item.time_updated,
+                            "layout": layout,
+                            "paths": rel_paths,
+                        }
+                        pre_manifest_dirty = True
+                        reused_count += 1
+                        downloaded_count += 1
+                        session_completed_bytes += _get_dir_size_bytes(cached_src)
+                        self.on_log(f"Reused local copy of {item.item_id} from {cached_src}")
+                        self.on_item_status(item.item_id, "Installed (reused)")
+                        self.on_progress(
+                            skipped_count + reused_count,
+                            total,
+                            f"Reused local mod {skipped_count + reused_count}/{total} — {clean_mod_title(item.title)}",
+                        )
+                        continue
+                    except OSError as exc:
+                        self.on_log(f"Local reuse failed for {item.item_id} ({exc}), queuing download...")
+
+            if needs_update and skip_existing:
                 pending_ids.append(item.item_id)
                 self.on_item_status(item.item_id, "Queued (update)")
             else:
                 pending_ids.append(item.item_id)
                 self.on_item_status(item.item_id, "Queued")
 
-        completed_count = skipped_count
-        session_start = time.monotonic()
-        session_completed_bytes = 0
-        failed_ids_live: set[str] = set()
+        if pre_manifest_dirty:
+            save_manifest(dest_dir, manifest)
+
+        completed_count = skipped_count + reused_count
 
         def _emit_telemetry(
             *,
@@ -799,17 +1431,24 @@ class SteamCMDRunner:
                 )
             )
 
-        prep_msg = f"Prepared {len(pending_ids)} mod(s) ({skipped_count} skipped)..."
+        prep_msg = (
+            f"Prepared {len(pending_ids)} mod(s) "
+            f"({skipped_count} installed, {reused_count} reused locally)..."
+        )
         self.on_progress(completed_count, total, prep_msg)
         _emit_telemetry(done=completed_count, status_text=prep_msg)
 
         if not pending_ids:
-            ready_msg = f"All {total} mods already present."
+            ready_msg = (
+                f"Complete! All {total} mod(s) installed from local cache."
+                if reused_count > 0
+                else f"All {total} mods already present."
+            )
             self.on_progress(total, total, ready_msg)
             _emit_telemetry(done=total, status_text=ready_msg)
             return DownloadSummary(
                 total=total,
-                downloaded=0,
+                downloaded=downloaded_count,
                 skipped=skipped_count,
                 failed_ids=[],
                 cancelled=False,
@@ -867,7 +1506,6 @@ class SteamCMDRunner:
         if safe_script is not None:
             script_path = safe_script / "batch_script.txt"
 
-        downloaded_count = 0
         needs_steam_login = False
         last_errors: dict[str, str] = {}
         effective_retries = max(1, int(max_retries))
@@ -1142,12 +1780,15 @@ class SteamCMDRunner:
                                 try:
                                     if fid not in batch_live_done:
                                         session_completed_bytes += _get_dir_size_bytes(staged_mod)
-                                    if layout == "game_native" and effective_unwrap:
+                                    if layout == "game_native":
                                         installed_paths = _move_game_native_mod(
                                             staged_mod,
                                             dest_dir,
                                             final_mod,
                                             effective_unwrap,
+                                            app_id=item_obj.app_id or app_id,
+                                            item_id=fid,
+                                            strategy=effective_strategy,
                                         )
                                     else:
                                         _move_mod_directory(staged_mod, final_mod)
