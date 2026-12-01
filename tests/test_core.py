@@ -74,6 +74,30 @@ from steamcmd_runner import (  # noqa: E402
     sanitize_folder_name,
     save_manifest,
 )
+from mod_vault import (  # noqa: E402
+    ACTIVE_PROFILE_FILE,
+    KEEP_MODS_FILE,
+    _link_or_copy_tree,
+    check_vault_status,
+    clean_game_mods_folder,
+    delete_collection_profile,
+    deploy_collection_from_vault,
+    export_pz_modlist_preset,
+    get_default_vault_dir,
+    get_vault_mod_path,
+    import_existing_mods_to_vault,
+    list_backups,
+    list_collection_profiles,
+    preview_clean_switch,
+    prune_unused_vault_mods,
+    read_active_game_profile,
+    read_kept_mod_names,
+    register_collection_profile,
+    restore_backup,
+    set_kept_mod_names,
+    store_mod_in_vault,
+    vault_stats,
+)
 
 
 class TestCoreHelpers(unittest.TestCase):
@@ -485,119 +509,475 @@ class TestCustomModpacksAndSharing(unittest.TestCase):
         self.assertEqual([it.item_id for it in res.items], ["222", "111"])
 
 
+class TestModVaultAndCleanSwitch(unittest.TestCase):
+    def test_vault_single_copy_cache_and_link_or_copy_deploy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = get_default_vault_dir(root)
+            dest_dir = root / "Zomboid" / "mods"
+
+            raw_mod = root / "raw" / "3396446795"
+            mod42 = raw_mod / "mods" / "MoodleFramework" / "42"
+            mod42.mkdir(parents=True)
+            (mod42 / "mod.info").write_text("id=MoodleFramework\nname=Moodle Framework\n", encoding="utf-8")
+            (mod42 / "payload.bin").write_bytes(b"MF_DATA_12345")
+
+            item = WorkshopItem("3396446795", "Moodle Framework", "108600", 13, time_updated=500)
+            cached_path = store_mod_in_vault(vault_dir, "108600", item, raw_mod)
+            self.assertEqual(cached_path, vault_dir / "mods" / "108600" / "3396446795")
+            self.assertEqual(get_vault_mod_path(vault_dir, "108600", "3396446795"), cached_path)
+
+            # Remove original raw download to confirm Vault owns its independent cached copy
+            import shutil
+
+            shutil.rmtree(raw_mod)
+            self.assertTrue((cached_path / "mods" / "MoodleFramework" / "42" / "mod.info").is_file())
+
+            st_same = check_vault_status(vault_dir, "108600", [item])
+            self.assertEqual(st_same["3396446795"][0], "cached")
+            st_newer = check_vault_status(
+                vault_dir,
+                "108600",
+                [WorkshopItem("3396446795", "Moodle Framework", "108600", 13, time_updated=600)],
+            )
+            self.assertEqual(st_newer["3396446795"][0], "update_available")
+            st_miss = check_vault_status(
+                vault_dir,
+                "108600",
+                [WorkshopItem("9999999", "Missing Mod", "108600", 10, time_updated=100)],
+            )
+            self.assertEqual(st_miss["9999999"][0], "missing")
+
+            # Link-or-copy tree fallback when os.link raises OSError (e.g. cross-volume)
+            fb_dst = root / "cross_vol_copy"
+            with mock.patch("mod_vault.os.link", side_effect=OSError("EXDEV")):
+                _link_or_copy_tree(cached_path, fb_dst)
+            self.assertEqual(
+                (fb_dst / "mods" / "MoodleFramework" / "42" / "payload.bin").read_bytes(),
+                b"MF_DATA_12345",
+            )
+
+            col = CollectionResult("3725160942", "PZ Essential Pack", "108600", True, [item])
+            deploy_res = deploy_collection_from_vault(
+                vault_dir=vault_dir,
+                dest_dir=dest_dir,
+                result=col,
+                layout="game_native",
+                strategy="pz_mods",
+                clean_switch=True,
+            )
+            self.assertEqual(deploy_res.deployed_ids, ["3396446795"])
+            self.assertEqual(deploy_res.missing_ids, [])
+            self.assertEqual(deploy_res.pz_mod_ids, ["MoodleFramework"])
+            self.assertTrue((dest_dir / "MoodleFramework" / "42" / "mod.info").is_file())
+            self.assertTrue((dest_dir / ACTIVE_PROFILE_FILE).is_file())
+
+            active = read_active_game_profile(dest_dir)
+            self.assertIsNotNone(active)
+            self.assertEqual(active["collection_id"], "3725160942")
+            self.assertEqual(active["pz_mod_ids"], ["MoodleFramework"])
+
+    def test_clean_switch_pins_backups_restore_and_paradox_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            dest_dir = root / "pz_mods"
+
+            # Cache two PZ collections in Vault
+            src_a = root / "src_a"
+            (src_a / "mods" / "ModAlpha").mkdir(parents=True)
+            (src_a / "mods" / "ModAlpha" / "mod.info").write_text("id=ModAlpha\n", encoding="utf-8")
+            item_a = WorkshopItem("111001", "Mod Alpha", "108600", 50, time_updated=100)
+            store_mod_in_vault(vault_dir, "108600", item_a, src_a)
+
+            src_b = root / "src_b"
+            (src_b / "mods" / "ModBeta").mkdir(parents=True)
+            (src_b / "mods" / "ModBeta" / "mod.info").write_text("id=ModBeta\n", encoding="utf-8")
+            item_b = WorkshopItem("222002", "Mod Beta", "108600", 50, time_updated=100)
+            store_mod_in_vault(vault_dir, "108600", item_b, src_b)
+
+            col_a = CollectionResult("1000", "Pack A", "108600", True, [item_a])
+            col_b = CollectionResult("2000", "Pack B", "108600", True, [item_b])
+
+            deploy_collection_from_vault(vault_dir, dest_dir, col_a, layout="game_native", clean_switch=True)
+            self.assertTrue((dest_dir / "ModAlpha").is_dir())
+
+            # Add one untracked manual mod and one pinned manual mod
+            (dest_dir / "ManualUntracked").mkdir()
+            (dest_dir / "ManualUntracked" / "mod.info").write_text("id=ManualUntracked\n", encoding="utf-8")
+            (dest_dir / "PinnedManual").mkdir()
+            (dest_dir / "PinnedManual" / "mod.info").write_text("id=PinnedManual\n", encoding="utf-8")
+            set_kept_mod_names(dest_dir, ["PinnedManual"])
+            self.assertTrue((dest_dir / KEEP_MODS_FILE).is_file())
+            self.assertEqual(read_kept_mod_names(dest_dir), ["PinnedManual"])
+
+            preview = preview_clean_switch(dest_dir, "108600", [item_b], vault_dir)
+            self.assertEqual([p.name for p in preview["remove_paths"]], ["ModAlpha"])
+            self.assertEqual([p.name for p in preview["backup_paths"]], ["ManualUntracked"])
+            self.assertEqual(preview["kept_names"], ["PinnedManual"])
+            self.assertEqual(preview["vault_cached_ids"], ["222002"])
+
+            res_b = deploy_collection_from_vault(
+                vault_dir,
+                dest_dir,
+                col_b,
+                layout="game_native",
+                clean_switch=True,
+                backup_untracked=True,
+            )
+            self.assertFalse((dest_dir / "ModAlpha").exists())
+            self.assertTrue((dest_dir / "ModBeta").is_dir())
+            self.assertTrue((dest_dir / "PinnedManual" / "mod.info").is_file())
+            self.assertFalse((dest_dir / "ManualUntracked").exists())
+            self.assertIsNotNone(res_b.clean_result)
+            self.assertIsNotNone(res_b.clean_result.backup_dir)
+
+            backups = list_backups(vault_dir, "108600")
+            self.assertEqual(len(backups), 1)
+            self.assertIn("ManualUntracked", backups[0]["items"])
+
+            restored = restore_backup(Path(backups[0]["backup_dir"]), dest_dir)
+            self.assertTrue(any(p.name == "ManualUntracked" for p in restored))
+            self.assertTrue((dest_dir / "ManualUntracked" / "mod.info").is_file())
+
+            # Paradox .mod descriptor cleanup, backup, and pin protection
+            pdx_src = root / "pdx_src"
+            pdx_src.mkdir()
+            (pdx_src / "descriptor.mod").write_text('name="Tiny Outliner"\nversion="3.12.*"\n', encoding="utf-8")
+            pdx_item = WorkshopItem("1610578060", "Tiny Outliner", "281990", 64, time_updated=100)
+            store_mod_in_vault(vault_dir, "281990", pdx_item, pdx_src)
+
+            pdx_dest = root / "Paradox" / "Stellaris" / "mod"
+            pdx_col = CollectionResult("3000", "Stellaris Pack", "281990", True, [pdx_item])
+            deploy_collection_from_vault(
+                vault_dir, pdx_dest, pdx_col, layout="game_native", strategy="paradox_mod", clean_switch=True
+            )
+            self.assertTrue((pdx_dest / "1610578060" / "descriptor.mod").is_file())
+            self.assertTrue((pdx_dest / "1610578060.mod").is_file())
+
+            (pdx_dest / "LocalPdxMod").mkdir()
+            (pdx_dest / "LocalPdxMod" / "descriptor.mod").write_text('name="Local"\n', encoding="utf-8")
+            (pdx_dest / "LocalPdxMod.mod").write_text('name="Local"\npath="mod/LocalPdxMod"\n', encoding="utf-8")
+            (pdx_dest / "PinnedPdxMod").mkdir()
+            (pdx_dest / "PinnedPdxMod" / "descriptor.mod").write_text('name="Pinned"\n', encoding="utf-8")
+            (pdx_dest / "PinnedPdxMod.mod").write_text('name="Pinned"\npath="mod/PinnedPdxMod"\n', encoding="utf-8")
+            set_kept_mod_names(pdx_dest, ["PinnedPdxMod"])
+
+            pdx_clean = clean_game_mods_folder(pdx_dest, "281990", vault_dir, backup_untracked=True)
+            self.assertFalse((pdx_dest / "1610578060").exists())
+            self.assertFalse((pdx_dest / "1610578060.mod").exists())
+            self.assertFalse((pdx_dest / "LocalPdxMod").exists())
+            self.assertFalse((pdx_dest / "LocalPdxMod.mod").exists())
+            self.assertTrue((pdx_dest / "PinnedPdxMod").is_dir())
+            self.assertTrue((pdx_dest / "PinnedPdxMod.mod").is_file())
+            self.assertIsNotNone(pdx_clean.backup_dir)
+            self.assertTrue((pdx_clean.backup_dir / "LocalPdxMod.mod").is_file())
+
+    def test_collection_library_prune_import_and_pz_preset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+
+            used_src = root / "used_src"
+            used_src.mkdir()
+            (used_src / "data.txt").write_bytes(b"USED" * 20)
+            used_item = WorkshopItem("1001", "Used Mod", "108600", 80, time_updated=100)
+            store_mod_in_vault(vault_dir, "108600", used_item, used_src)
+
+            orphan_src = root / "orphan_src"
+            orphan_src.mkdir()
+            (orphan_src / "data.txt").write_bytes(b"ORPHAN" * 50)
+            orphan_item = WorkshopItem("9999", "Orphan Mod", "108600", 300, time_updated=100)
+            store_mod_in_vault(vault_dir, "108600", orphan_item, orphan_src)
+
+            col = CollectionResult("7777", "Kept Collection", "108600", True, [used_item])
+            register_collection_profile(vault_dir, col, source_url="https://steamcommunity.com/sharedfiles/filedetails/?id=7777")
+
+            profiles = list_collection_profiles(vault_dir)
+            self.assertEqual(len(profiles), 1)
+            self.assertEqual(profiles[0]["cached_count"], 1)
+            self.assertEqual(profiles[0]["missing_count"], 0)
+
+            stats_before = vault_stats(vault_dir)
+            self.assertEqual(stats_before["mod_count"], 2)
+            self.assertEqual(stats_before["unused_count"], 1)
+            self.assertEqual(stats_before["collection_count"], 1)
+
+            removed_count, freed_bytes = prune_unused_vault_mods(vault_dir)
+            self.assertEqual(removed_count, 1)
+            self.assertGreater(freed_bytes, 0)
+            self.assertIsNone(get_vault_mod_path(vault_dir, "108600", "9999"))
+            self.assertIsNotNone(get_vault_mod_path(vault_dir, "108600", "1001"))
+
+            self.assertTrue(delete_collection_profile(vault_dir, "7777"))
+            self.assertEqual(list_collection_profiles(vault_dir), [])
+            self.assertIsNotNone(get_vault_mod_path(vault_dir, "108600", "1001"))
+
+            # import_existing_mods_to_vault across manifest, steamapps, [id] folder, and descriptor.mod
+            import_src = root / "old_mods"
+            (import_src / "ManifestMod").mkdir(parents=True)
+            (import_src / "ManifestMod" / "mod.info").write_text("id=ManifestMod\n", encoding="utf-8")
+            save_manifest(
+                import_src,
+                {
+                    "55501": {
+                        "title": "Manifest Mod",
+                        "app_id": "108600",
+                        "time_updated": 123,
+                        "paths": ["ManifestMod"],
+                    }
+                },
+            )
+            (import_src / "steamapps" / "workshop" / "content" / "108600" / "55502").mkdir(parents=True)
+            (import_src / "steamapps" / "workshop" / "content" / "108600" / "55502" / "a.txt").write_text("x", encoding="utf-8")
+            (import_src / "Cool Stuff [55503]").mkdir(parents=True)
+            (import_src / "Cool Stuff [55503]" / "b.txt").write_text("y", encoding="utf-8")
+            (import_src / "PdxNamedFolder").mkdir(parents=True)
+            (import_src / "PdxNamedFolder" / "descriptor.mod").write_text('remote_file_id="55504"\n', encoding="utf-8")
+
+            imp_res = import_existing_mods_to_vault(vault_dir, import_src, "108600")
+            self.assertEqual(imp_res["imported"], 4)
+            self.assertEqual(set(imp_res["imported_ids"]), {"55501", "55502", "55503", "55504"})
+
+            # export_pz_modlist_preset -> isolated <tmp>/Zomboid/Lua/saved_modlists.txt
+            pz_root = root / "Zomboid"
+            pz_mods = pz_root / "mods"
+            (pz_mods / "CoolMod" / "42").mkdir(parents=True)
+            (pz_mods / "CoolMod" / "42" / "mod.info").write_text("id=CoolModId\n", encoding="utf-8")
+            preset_file = export_pz_modlist_preset(pz_mods, "Friday: Co-op; Pack")
+            self.assertEqual(preset_file, pz_root / "Lua" / "saved_modlists.txt")
+            self.assertIn("Friday Co-op Pack:CoolModId;", preset_file.read_text(encoding="utf-8"))
+
+            export_pz_modlist_preset(pz_mods, "Other Pack", pz_mod_ids=["OtherMod"])
+            export_pz_modlist_preset(pz_mods, "Friday: Co-op; Pack", pz_mod_ids=["ModA", "ModB"])
+            lines = preset_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, ["Friday Co-op Pack:ModA;ModB;", "Other Pack:OtherMod;"])
+
+    def test_steamcmd_runner_vault_instant_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            raw_mod = root / "raw" / "3396446795"
+            (raw_mod / "mods" / "MoodleFramework" / "42").mkdir(parents=True)
+            (raw_mod / "mods" / "MoodleFramework" / "42" / "mod.info").write_text(
+                "id=MoodleFramework\n", encoding="utf-8"
+            )
+            item = WorkshopItem("3396446795", "Moodle Framework", "108600", 120, time_updated=500)
+            store_mod_in_vault(vault_dir, "108600", item, raw_mod)
+
+            game_mods = root / "game_mods"
+            statuses: list[tuple[str, str]] = []
+            runner = SteamCMDRunner(
+                steamcmd_dir=root / "steamcmd",
+                on_item_status=lambda iid, st: statuses.append((iid, st)),
+            )
+            with mock.patch.object(
+                runner, "ensure_steamcmd", side_effect=AssertionError("SteamCMD should not run!")
+            ):
+                summary = runner.download_items(
+                    app_id="108600",
+                    items=[item],
+                    dest_dir=game_mods,
+                    layout="game_native",
+                    skip_existing=True,
+                    strategy="pz_mods",
+                    vault_dir=vault_dir,
+                )
+            self.assertEqual(summary.downloaded, 1)
+            self.assertEqual(summary.failed_ids, [])
+            self.assertIn(("3396446795", "Installed (Vault)"), statuses)
+            self.assertTrue((game_mods / "MoodleFramework" / "42" / "mod.info").is_file())
+            self.assertIn("3396446795", load_manifest(game_mods))
+
+
 class TestGuiSmoke(unittest.TestCase):
     def test_pyside_dashboard_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        win = gui_app.MainWindow()
-        try:
-            qapp.processEvents()
-            self.assertEqual(win.watermark_label.text(), "Owned by Off-Script Studios")
-            self.assertEqual(gui_app.BUY_ME_A_COFFEE_URL, "https://buymeacoffee.com/zaylaaurorq")
-            self.assertEqual(gui_app.GITHUB_URL, "https://github.com/zaylaaurora-byte/WorkshopSync")
-            self.assertIn("WorkshopSync", win.windowTitle())
-            self.assertEqual(gui_app.LAYOUT_OPTIONS[0][0], "game_native")
-            self.assertIsInstance(win.speed_chart, gui_app.SpeedAreaChart)
-            self.assertIsInstance(win.batch_chart, gui_app.BatchPillBarChart)
-            self.assertGreaterEqual(win.preset_combo.count(), 15)
-            self.assertEqual(win.mods_table.columnCount(), 7)
-            self.assertEqual(win.packs_btn.text(), "Packs ▾")
-            self.assertEqual(win.add_mods_btn.text(), "+ Add Mods")
-            self.assertEqual(win.customize_share_btn.text(), "Customize && Share")
-            self.assertEqual(win.fix_folder_btn.text(), "Fix / Install Folder")
+        self.assertEqual(APP_VERSION, "1.3.0")
 
-            sample_res = CollectionResult(
-                "3725160942",
-                "B42 STABLE - Essential Mods",
-                "108600",
-                True,
-                [
-                    WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100),
-                    WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
-                ],
-            )
-            win._populate_table(sample_res)
-            self.assertIn("B42 STABLE - Essential Mods", win.active_collection_label.text())
+        with tempfile.TemporaryDirectory() as tmp_env:
+            env_root = Path(tmp_env)
+            tmp_data = env_root / "appdata"
+            tmp_data.mkdir(parents=True)
+            tmp_settings = tmp_data / "settings.json"
+            tmp_mods = env_root / "Zomboid" / "mods"
+            tmp_mods.mkdir(parents=True)
+            tmp_vault = env_root / "vault"
 
-            # Test append deduplication, reorder, and remove
-            win._on_append_succeeded(
-                CollectionResult(
-                    "custom",
-                    "Extra",
-                    "108600",
-                    True,
-                    [
-                        WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
-                        WorkshopItem("2950902979", "True Music", "108600", 88000, 300),
-                    ],
-                )
-            )
-            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2169435993", "2950902979"])
-            win._move_item_in_pack("2950902979", -1)
-            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979", "2169435993"])
-            win._remove_item_from_pack("2169435993")
-            self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979"])
-            self.assertEqual(win._row_by_id["2950902979"], 1)
+            with (
+                mock.patch.object(gui_app, "DATA_DIR", tmp_data),
+                mock.patch.object(gui_app, "SETTINGS_PATH", tmp_settings),
+            ):
+                win = gui_app.MainWindow()
+                try:
+                    qapp.processEvents()
+                    self.assertEqual(win.watermark_label.text(), "Owned by Off-Script Studios")
+                    self.assertEqual(gui_app.BUY_ME_A_COFFEE_URL, "https://buymeacoffee.com/zaylaaurorq")
+                    self.assertEqual(gui_app.GITHUB_URL, "https://github.com/zaylaaurora-byte/WorkshopSync")
+                    self.assertIn("WorkshopSync", win.windowTitle())
+                    self.assertEqual(gui_app.LAYOUT_OPTIONS[0][0], "game_native")
+                    self.assertIsInstance(win.speed_chart, gui_app.SpeedAreaChart)
+                    self.assertIsInstance(win.batch_chart, gui_app.BatchPillBarChart)
+                    self.assertGreaterEqual(win.preset_combo.count(), 15)
+                    self.assertEqual(win.mods_table.columnCount(), 7)
+                    self.assertEqual(win.packs_btn.text(), "Packs ▾")
+                    self.assertEqual(win.add_mods_btn.text(), "+ Add Mods")
+                    self.assertEqual(win.customize_share_btn.text(), "Customize && Share")
+                    self.assertEqual(win.fix_folder_btn.text(), "Fix / Install Folder")
 
-            with tempfile.TemporaryDirectory() as tmp:
-                pack = CustomModpack(
-                    pack_id="smoke-pack",
-                    title="Smoke Custom Pack",
-                    app_id="108600",
-                    items=list(win._current_result.items),
-                )
-                pack_dlg = gui_app.CustomizePackDialog(win, Path(tmp), pack)
-                self.assertTrue(pack_dlg.code_preview.text().startswith("WSYNC1:"))
-                pack_dlg._on_save_clicked()
-                self.assertTrue(pack_dlg.did_save)
-                self.assertEqual(len(load_saved_packs(Path(tmp))), 1)
-                pack_dlg.close()
+                    # v1.3.0 Vault & Clean Switch widgets
+                    self.assertEqual(win.nav_vault_btn.toolTip(), "Vault & Profiles")
+                    self.assertTrue(win.clean_switch_chk.isChecked())
+                    self.assertEqual(win.clean_switch_chk.text(), "Clean Switch")
+                    self.assertEqual(win.vault_switch_btn.text(), "⚡ Clean Switch && Install")
+                    self.assertEqual(win.vault_collections_table.columnCount(), 5)
+                    self.assertIsNotNone(win.vault_copy_pz_btn)
+                    self.assertIsNotNone(win.vault_save_pz_btn)
+                    self.assertIsNotNone(win.vault_pin_mods_btn)
+                    self.assertIsNotNone(win.vault_restore_backup_btn)
+                    self.assertIsNotNone(win.vault_load_dash_btn)
+                    self.assertIsNotNone(win.vault_delete_prof_btn)
+                    self.assertIsNotNone(win.vault_import_btn)
+                    self.assertIsNotNone(win.vault_prune_btn)
+                    self.assertIsNotNone(win.vault_dir_edit)
 
-            sync_res = CollectionResult(
-                "3725160942",
-                "B42 STABLE - Essential Mods",
-                "108600",
-                True,
-                [WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100)],
-            )
-            dlg = gui_app.SyncCheckDialog(
-                win,
-                sync_res,
-                {"3396446795": ("missing", [])},
-                {"3396446795": "Timeout"},
-                "SYNC-123456",
-            )
-            self.assertEqual(len(dlg.fix_items), 1)
-            self.assertIn("SYNC-123456", dlg.sync_code_pill.text())
-            dlg.close()
+                    win._loading_settings = True
+                    win.dest_edit.setText(str(tmp_mods))
+                    win.vault_dir_edit.setText(str(tmp_vault))
+                    win._loading_settings = False
 
-            fix_dlg = gui_app.InstallToGameDialog(
-                win, {}, initial_source=Path.home(), initial_app_id="108600"
-            )
-            self.assertIn("Project Zomboid", fix_dlg.game_combo.currentText())
-            fix_dlg.close()
+                    sample_res = CollectionResult(
+                        "3725160942",
+                        "B42 STABLE - Essential Mods",
+                        "108600",
+                        True,
+                        [
+                            WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100),
+                            WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
+                        ],
+                    )
+                    register_collection_profile(tmp_vault, sample_res)
+                    win._switch_page(2)
+                    qapp.processEvents()
+                    self.assertEqual(win.pages.currentIndex(), 2)
+                    self.assertTrue(win.nav_vault_btn.isChecked())
+                    self.assertEqual(win.vault_collections_table.rowCount(), 1)
+                    self.assertIn("1 profile", win.vault_lib_count_label.text())
+                    self.assertIn("Vault Storage:", win.vault_stats_label.text())
+                    win._switch_page(0)
 
-            self.assertEqual(win.version_btn.text(), f"v{APP_VERSION}")
-            self.assertTrue(win.update_pill_btn.isHidden())
-            self.assertEqual(win.check_update_btn.text(), "Check for Updates")
+                    win._populate_table(sample_res)
+                    self.assertIn("B42 STABLE - Essential Mods", win.active_collection_label.text())
 
-            up_info = UpdateInfo(
-                current_version=APP_VERSION,
-                latest_version="9.9.9",
-                is_available=True,
-                release_name="WorkshopSync v9.9.9",
-                release_notes="New release notes",
-                html_url="https://github.com/zaylaaurora-byte/WorkshopSync/releases/tag/v9.9.9",
-                asset_name="WorkshopSync.exe",
-                asset_url="https://example.com/WorkshopSync.exe",
-                asset_size=1024,
-            )
-            up_dlg = gui_app.UpdateDialog(win, up_info)
-            self.assertIn("9.9.9", up_dlg.windowTitle())
-            self.assertIn("New release notes", up_dlg.notes_edit.toPlainText())
-            up_dlg.close()
-        finally:
-            win.close()
+                    # Test append deduplication, reorder, and remove
+                    win._on_append_succeeded(
+                        CollectionResult(
+                            "custom",
+                            "Extra",
+                            "108600",
+                            True,
+                            [
+                                WorkshopItem("2169435993", "Mod Options", "108600", 52400, 200),
+                                WorkshopItem("2950902979", "True Music", "108600", 88000, 300),
+                            ],
+                        )
+                    )
+                    self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2169435993", "2950902979"])
+                    win._move_item_in_pack("2950902979", -1)
+                    self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979", "2169435993"])
+                    win._remove_item_from_pack("2169435993")
+                    self.assertEqual([i.item_id for i in win._current_result.items], ["3396446795", "2950902979"])
+                    self.assertEqual(win._row_by_id["2950902979"], 1)
+
+                    cs_dlg = gui_app.CleanSwitchConfirmDialog(
+                        win,
+                        "Pack B",
+                        tmp_mods,
+                        {
+                            "remove_paths": [tmp_mods / "OldMod"],
+                            "backup_paths": [tmp_mods / "ManualMod"],
+                            "kept_names": ["PinnedMod"],
+                            "vault_cached_ids": ["3396446795"],
+                            "download_ids": ["2950902979"],
+                        },
+                        total_items=2,
+                    )
+                    self.assertEqual(cs_dlg.remove_count_lbl.text(), "1")
+                    self.assertEqual(cs_dlg.backup_count_lbl.text(), "1")
+                    self.assertEqual(cs_dlg.vault_count_lbl.text(), "1")
+                    self.assertEqual(cs_dlg.download_count_lbl.text(), "1")
+                    self.assertEqual(cs_dlg.confirm_btn.text(), "⚡ Confirm Clean Switch && Install")
+                    self.assertTrue(cs_dlg.backup_untracked())
+                    cs_dlg.close()
+
+                    pin_dlg = gui_app.PinManualModsDialog(win, tmp_mods, app_id="108600")
+                    pin_dlg.close()
+                    rst_dlg = gui_app.RestoreBackupDialog(win, tmp_vault, tmp_mods, app_id="108600")
+                    rst_dlg.close()
+                    imp_dlg = gui_app.ImportToVaultDialog(win, {}, initial_source=tmp_mods, initial_app_id="108600")
+                    imp_dlg.close()
+
+                    pack_dir = env_root / "packs"
+                    pack = CustomModpack(
+                        pack_id="smoke-pack",
+                        title="Smoke Custom Pack",
+                        app_id="108600",
+                        items=list(win._current_result.items),
+                    )
+                    pack_dlg = gui_app.CustomizePackDialog(win, pack_dir, pack)
+                    self.assertTrue(pack_dlg.code_preview.text().startswith("WSYNC1:"))
+                    pack_dlg._on_save_clicked()
+                    self.assertTrue(pack_dlg.did_save)
+                    self.assertEqual(len(load_saved_packs(pack_dir)), 1)
+                    pack_dlg.close()
+
+                    sync_res = CollectionResult(
+                        "3725160942",
+                        "B42 STABLE - Essential Mods",
+                        "108600",
+                        True,
+                        [WorkshopItem("3396446795", "Moodle Framework", "108600", 180592, 100)],
+                    )
+                    dlg = gui_app.SyncCheckDialog(
+                        win,
+                        sync_res,
+                        {"3396446795": ("missing", [])},
+                        {"3396446795": "Timeout"},
+                        "SYNC-123456",
+                    )
+                    self.assertEqual(len(dlg.fix_items), 1)
+                    self.assertIn("SYNC-123456", dlg.sync_code_pill.text())
+                    dlg.close()
+
+                    fix_dlg = gui_app.InstallToGameDialog(
+                        win, {}, initial_source=tmp_mods, initial_app_id="108600"
+                    )
+                    self.assertIn("Project Zomboid", fix_dlg.game_combo.currentText())
+                    fix_dlg.close()
+
+                    self.assertEqual(win.version_btn.text(), "v1.3.0")
+                    self.assertEqual(win.version_btn.text(), f"v{APP_VERSION}")
+                    self.assertTrue(win.update_pill_btn.isHidden())
+                    self.assertEqual(win.check_update_btn.text(), "Check for Updates")
+
+                    up_info = UpdateInfo(
+                        current_version=APP_VERSION,
+                        latest_version="9.9.9",
+                        is_available=True,
+                        release_name="WorkshopSync v9.9.9",
+                        release_notes="New release notes",
+                        html_url="https://github.com/zaylaaurora-byte/WorkshopSync/releases/tag/v9.9.9",
+                        asset_name="WorkshopSync.exe",
+                        asset_url="https://example.com/WorkshopSync.exe",
+                        asset_size=1024,
+                    )
+                    up_dlg = gui_app.UpdateDialog(win, up_info)
+                    self.assertIn("9.9.9", up_dlg.windowTitle())
+                    self.assertIn("New release notes", up_dlg.notes_edit.toPlainText())
+                    up_dlg.close()
+                finally:
+                    win.close()
 
 
 class _FakeHTTPResp:

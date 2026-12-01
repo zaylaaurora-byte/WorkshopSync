@@ -13,7 +13,30 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from game_presets import detect_game_mod_dir, find_steam_libraries, list_preset_choices
+from game_presets import GAME_PRESETS, detect_game_mod_dir, find_steam_libraries, list_preset_choices
+from mod_vault import (
+    CleanSwitchResult,
+    PARADOX_APP_IDS,
+    VaultDeployResult,
+    check_vault_status,
+    delete_collection_profile,
+    deploy_collection_from_vault,
+    export_pz_modlist_preset,
+    get_default_vault_dir,
+    import_existing_mods_to_vault,
+    list_backups,
+    list_collection_profiles,
+    preview_clean_switch,
+    profile_to_collection_result,
+    prune_unused_vault_mods,
+    read_active_game_profile,
+    read_kept_mod_names,
+    register_collection_profile,
+    restore_backup,
+    set_kept_mod_names,
+    vault_stats,
+    write_active_game_profile,
+)
 from modpacks import (
     CustomModpack,
     decode_share_code,
@@ -45,6 +68,7 @@ from steamcmd_runner import (
     delete_installed_mod,
     get_runtime_data_dir,
     install_existing_folder_to_game,
+    load_manifest,
     parse_pz_mod_ids,
     prune_empty_dirs,
     resolve_installed_paths,
@@ -129,6 +153,9 @@ class WorkerSignals(QtCore.QObject):
     worker_failed = QtCore.Signal(str)
     update_check_finished = QtCore.Signal(object, bool)
     update_check_failed = QtCore.Signal(str, bool)
+    vault_deploy_finished = QtCore.Signal(object)
+    vault_import_finished = QtCore.Signal(object)
+    vault_prune_finished = QtCore.Signal(int, int)
 
 
 class SpeedAreaChart(QtWidgets.QWidget):
@@ -1286,6 +1313,451 @@ class UpdateDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Update Failed", err)
 
 
+class CleanSwitchConfirmDialog(QtWidgets.QDialog):
+    """Preview Clean Switch impact before replacing active mods in a game's mods folder."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        collection_title: str,
+        dest_dir: Path,
+        preview: dict[str, object],
+        total_items: int = 0,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Clean Switch Preview — {collection_title}")
+        self.resize(680, 470)
+        self.setMinimumSize(560, 380)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        remove_paths = list(preview.get("remove_paths") or [])  # type: ignore[arg-type]
+        backup_paths = list(preview.get("backup_paths") or [])  # type: ignore[arg-type]
+        kept_names = list(preview.get("kept_names") or [])  # type: ignore[arg-type]
+        vault_cached_ids = list(preview.get("vault_cached_ids") or [])  # type: ignore[arg-type]
+        download_ids = list(preview.get("download_ids") or [])  # type: ignore[arg-type]
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(12)
+
+        cap = QtWidgets.QLabel("CLEAN SWITCH & GAME PROFILE PREVIEW")
+        cap.setObjectName("CardCaption")
+        layout.addWidget(cap)
+
+        title_lbl = QtWidgets.QLabel(f"Switching to: {collection_title}")
+        title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc; background: transparent;")
+        layout.addWidget(title_lbl)
+
+        dest_lbl = QtWidgets.QLabel(f"Target folder: {dest_dir}")
+        dest_lbl.setObjectName("InfoBadge")
+        layout.addWidget(dest_lbl)
+
+        stats_row = QtWidgets.QHBoxLayout()
+        stats_row.setSpacing(10)
+
+        def _make_stat(caption: str, count_val: int, color: str) -> QtWidgets.QLabel:
+            card = QtWidgets.QFrame()
+            card.setObjectName("BentoCard")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(2)
+            c_lbl = QtWidgets.QLabel(caption)
+            c_lbl.setObjectName("CardCaption")
+            v_lbl = QtWidgets.QLabel(str(count_val))
+            v_lbl.setStyleSheet(f"font-size: 20px; font-weight: 700; color: {color}; background: transparent;")
+            cl.addWidget(c_lbl)
+            cl.addWidget(v_lbl)
+            stats_row.addWidget(card, stretch=1)
+            return v_lbl
+
+        self.remove_count_lbl = _make_stat("OLD MODS TO REMOVE", len(remove_paths), "#fb7185")
+        self.backup_count_lbl = _make_stat("MANUAL BACKED UP", len(backup_paths), "#fbbf24")
+        self.vault_count_lbl = _make_stat("INSTANT VAULT", len(vault_cached_ids), "#2dd4bf")
+        self.download_count_lbl = _make_stat("TO DOWNLOAD", len(download_ids), "#38bdf8")
+        layout.addLayout(stats_row)
+
+        details_lines: list[str] = []
+        if total_items > 0:
+            details_lines.append(
+                f"Target Collection: {total_items} mod(s) — {len(vault_cached_ids)} instant from Vault, {len(download_ids)} via SteamCMD."
+            )
+            details_lines.append("")
+        if remove_paths:
+            details_lines.append(f"Old Workshop Mods to Remove ({len(remove_paths)}) [cached safely in Vault if previously stored]:")
+            for p in remove_paths[:25]:
+                details_lines.append(f"  - {Path(p).name}")
+            if len(remove_paths) > 25:
+                details_lines.append(f"  ...and {len(remove_paths) - 25} more")
+            details_lines.append("")
+        if backup_paths:
+            details_lines.append(f"Untracked / Manual Mods to Back Up to Vault ({len(backup_paths)}):")
+            for p in backup_paths[:25]:
+                details_lines.append(f"  - {Path(p).name}")
+            if len(backup_paths) > 25:
+                details_lines.append(f"  ...and {len(backup_paths) - 25} more")
+            details_lines.append("")
+        if kept_names:
+            details_lines.append(f"Pinned Manual Mods Kept Untouched ({len(kept_names)}):")
+            for name in kept_names:
+                details_lines.append(f"  * {name}")
+            details_lines.append("")
+        if not remove_paths and not backup_paths:
+            details_lines.append("Destination folder has no conflicting mods to remove or back up.")
+
+        self.details_edit = QtWidgets.QPlainTextEdit()
+        self.details_edit.setObjectName("LogConsole")
+        self.details_edit.setReadOnly(True)
+        self.details_edit.setPlainText("\n".join(details_lines).strip())
+        layout.addWidget(self.details_edit, stretch=1)
+
+        self.backup_chk = QtWidgets.QCheckBox(
+            "Back up untracked manual mods to Vault before cleaning (recommended)"
+        )
+        self.backup_chk.setObjectName("DarkCheck")
+        self.backup_chk.setChecked(True)
+        layout.addWidget(self.backup_chk)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        self.confirm_btn = QtWidgets.QPushButton("⚡ Confirm Clean Switch && Install")
+        self.confirm_btn.setObjectName("PrimaryBtn")
+        self.confirm_btn.clicked.connect(self.accept)
+        btns.addWidget(self.confirm_btn)
+        btns.addStretch(1)
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+
+    def backup_untracked(self) -> bool:
+        return bool(self.backup_chk.isChecked())
+
+
+class PinManualModsDialog(QtWidgets.QDialog):
+    """Toggle folder/file names to preserve across Clean Switch (.workshopsync_keep.json)."""
+
+    def __init__(self, parent: QtWidgets.QWidget, dest_dir: Path, app_id: str = "") -> None:
+        super().__init__(parent)
+        self.dest_dir = Path(dest_dir)
+        self.setWindowTitle("Pin Manual Mods (Keep Across Clean Switch)")
+        self.resize(520, 440)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(10)
+
+        cap = QtWidgets.QLabel("PINNED MANUAL MODS (.workshopsync_keep.json)")
+        cap.setObjectName("CardCaption")
+        layout.addWidget(cap)
+
+        hint = QtWidgets.QLabel(
+            f"Checked folders or mod files in {self.dest_dir} will NEVER be removed or moved by Clean Switch."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("MetricSub")
+        layout.addWidget(hint)
+
+        self.list_widget = QtWidgets.QListWidget()
+        self.list_widget.setStyleSheet(
+            "QListWidget { background-color: #0d121b; color: #e2e8f0; border: 1px solid #1e293b; "
+            "border-radius: 10px; padding: 6px; font-size: 12px; }"
+            "QListWidget::item { padding: 5px 6px; border-bottom: 1px solid #141d2b; }"
+        )
+        layout.addWidget(self.list_widget, stretch=1)
+
+        kept = read_kept_mod_names(self.dest_dir)
+        kept_lower = {k.lower() for k in kept}
+        is_pdx = str(app_id or "").strip() in PARADOX_APP_IDS
+
+        seen: set[str] = set()
+        candidates: list[tuple[str, bool]] = []
+        if self.dest_dir.is_dir():
+            for entry in sorted(self.dest_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.name.startswith(".") or entry.name.startswith("_"):
+                    continue
+                if entry.is_dir() or entry.suffix.lower() in {".vpk", ".tmod", ".gma"} or (
+                    is_pdx and entry.suffix.lower() == ".mod" and not (self.dest_dir / entry.stem).is_dir()
+                ):
+                    low = entry.name.lower()
+                    if low not in seen:
+                        seen.add(low)
+                        candidates.append((entry.name, low in kept_lower))
+
+        for name in kept:
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                candidates.append((name, True))
+
+        for name, is_kept in candidates:
+            item = QtWidgets.QListWidgetItem(name)
+            item.setFlags(
+                QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsEnabled
+                | QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            item.setCheckState(
+                QtCore.Qt.CheckState.Checked if is_kept else QtCore.Qt.CheckState.Unchecked
+            )
+            self.list_widget.addItem(item)
+
+        add_row = QtWidgets.QHBoxLayout()
+        add_row.setSpacing(8)
+        self.custom_name_edit = QtWidgets.QLineEdit()
+        self.custom_name_edit.setObjectName("DarkInput")
+        self.custom_name_edit.setPlaceholderText("Add custom folder or mod filename to pin...")
+        add_row.addWidget(self.custom_name_edit, stretch=1)
+        add_btn = QtWidgets.QPushButton("+ Pin Name")
+        add_btn.setObjectName("SecondaryBtn")
+        add_btn.clicked.connect(self._on_add_custom)
+        add_row.addWidget(add_btn)
+        layout.addLayout(add_row)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        save_btn = QtWidgets.QPushButton("Save Pinned Mods")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self._on_save)
+        btns.addWidget(save_btn)
+        btns.addStretch(1)
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+
+    def _on_add_custom(self) -> None:
+        name = self.custom_name_edit.text().strip()
+        if not name:
+            return
+        for idx in range(self.list_widget.count()):
+            existing = self.list_widget.item(idx)
+            if existing and existing.text().lower() == name.lower():
+                existing.setCheckState(QtCore.Qt.CheckState.Checked)
+                self.custom_name_edit.clear()
+                return
+        item = QtWidgets.QListWidgetItem(name)
+        item.setFlags(
+            QtCore.Qt.ItemFlag.ItemIsUserCheckable
+            | QtCore.Qt.ItemFlag.ItemIsEnabled
+            | QtCore.Qt.ItemFlag.ItemIsSelectable
+        )
+        item.setCheckState(QtCore.Qt.CheckState.Checked)
+        self.list_widget.addItem(item)
+        self.custom_name_edit.clear()
+
+    def selected_names(self) -> list[str]:
+        out: list[str] = []
+        for idx in range(self.list_widget.count()):
+            it = self.list_widget.item(idx)
+            if it and it.checkState() == QtCore.Qt.CheckState.Checked:
+                out.append(it.text().strip())
+        return out
+
+    def _on_save(self) -> None:
+        set_kept_mod_names(self.dest_dir, self.selected_names())
+        self.accept()
+
+
+class RestoreBackupDialog(QtWidgets.QDialog):
+    """Browse Clean Switch backups in Vault and restore untracked mods to destination folder."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        vault_dir: Path,
+        dest_dir: Path,
+        app_id: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.vault_dir = Path(vault_dir)
+        self.dest_dir = Path(dest_dir)
+        self.restored_paths: list[Path] = []
+        self.setWindowTitle("Restore Clean Switch Backup")
+        self.resize(640, 420)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(10)
+
+        cap = QtWidgets.QLabel("CLEAN SWITCH BACKUPS")
+        cap.setObjectName("CardCaption")
+        layout.addWidget(cap)
+
+        sub = QtWidgets.QLabel(f"Restore backed-up manual mods into: {self.dest_dir}")
+        sub.setObjectName("MetricSub")
+        layout.addWidget(sub)
+
+        self.backups_list = list_backups(self.vault_dir, app_id=app_id)
+        if not self.backups_list and app_id:
+            self.backups_list = list_backups(self.vault_dir, app_id="")
+
+        self.table = QtWidgets.QTableWidget(len(self.backups_list), 4)
+        self.table.setObjectName("ModsTable")
+        self.table.setHorizontalHeaderLabels(["Backup", "App ID", "Mods", "Size"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setShowGrid(False)
+        hv = self.table.horizontalHeader()
+        hv.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        hv.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hv.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hv.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(1, 90)
+        self.table.setColumnWidth(2, 70)
+        self.table.setColumnWidth(3, 95)
+
+        for r, entry in enumerate(self.backups_list):
+            created = str(entry.get("created_at") or entry.get("name") or "")
+            items_preview = ", ".join(str(x) for x in (entry.get("items") or [])[:5])
+            c0 = QtWidgets.QTableWidgetItem(created)
+            c0.setToolTip(items_preview)
+            c1 = QtWidgets.QTableWidgetItem(str(entry.get("app_id") or ""))
+            c2 = QtWidgets.QTableWidgetItem(str(entry.get("item_count") or 0))
+            c3 = QtWidgets.QTableWidgetItem(format_bytes(int(entry.get("total_bytes") or 0)))
+            self.table.setItem(r, 0, c0)
+            self.table.setItem(r, 1, c1)
+            self.table.setItem(r, 2, c2)
+            self.table.setItem(r, 3, c3)
+
+        if self.backups_list:
+            self.table.selectRow(0)
+        self.table.currentCellChanged.connect(self._on_selection_changed)
+        layout.addWidget(self.table, stretch=1)
+
+        self.preview_lbl = QtWidgets.QLabel(
+            "No backups found yet." if not self.backups_list else ""
+        )
+        self.preview_lbl.setWordWrap(True)
+        self.preview_lbl.setObjectName("InfoBadge")
+        layout.addWidget(self.preview_lbl)
+        self._on_selection_changed(0, 0, -1, -1)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        self.restore_btn = QtWidgets.QPushButton("⏪ Restore Selected Backup")
+        self.restore_btn.setObjectName("PrimaryBtn")
+        self.restore_btn.setEnabled(bool(self.backups_list))
+        self.restore_btn.clicked.connect(self._on_restore)
+        btns.addWidget(self.restore_btn)
+        btns.addStretch(1)
+        close_btn = QtWidgets.QPushButton("Close")
+        close_btn.setObjectName("SecondaryBtn")
+        close_btn.clicked.connect(self.reject)
+        btns.addWidget(close_btn)
+        layout.addLayout(btns)
+
+    def _on_selection_changed(self, row: int, _col: int, _pr: int, _pc: int) -> None:
+        if not (0 <= row < len(self.backups_list)):
+            return
+        items = [str(x) for x in (self.backups_list[row].get("items") or [])]
+        preview = ", ".join(items[:8]) + ("..." if len(items) > 8 else "")
+        self.preview_lbl.setText(f"Contents: {preview}" if preview else "Empty backup folder")
+
+    def _on_restore(self) -> None:
+        row = self.table.currentRow()
+        if not (0 <= row < len(self.backups_list)):
+            return
+        bdir = Path(self.backups_list[row]["backup_dir"])  # type: ignore[arg-type]
+        try:
+            self.restored_paths = restore_backup(bdir, self.dest_dir)
+            self.accept()
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Restore Failed", str(exc))
+
+
+class ImportToVaultDialog(QtWidgets.QDialog):
+    """Select an existing downloaded/game mods folder and Game/App ID to import into the Vault."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        custom_presets: dict[str, dict],
+        initial_source: Path,
+        initial_app_id: str = "108600",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import Folder to Mod Vault")
+        self.resize(560, 230)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(10)
+
+        cap = QtWidgets.QLabel("IMPORT EXISTING MODS TO LOCAL VAULT")
+        cap.setObjectName("CardCaption")
+        layout.addWidget(cap)
+
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+
+        src_row = QtWidgets.QHBoxLayout()
+        self.src_edit = QtWidgets.QLineEdit(str(initial_source))
+        self.src_edit.setObjectName("DarkInput")
+        src_btn = QtWidgets.QPushButton("Browse...")
+        src_btn.setObjectName("SecondaryBtn")
+        src_btn.clicked.connect(self._browse)
+        src_row.addWidget(self.src_edit, stretch=1)
+        src_row.addWidget(src_btn)
+        form.addRow("Source Folder:", src_row)
+
+        self.game_combo = QtWidgets.QComboBox()
+        self.game_combo.setObjectName("HeaderCombo")
+        choices = [
+            (pid, lbl) for pid, lbl in list_preset_choices(custom_presets, include_discovered=True)
+            if pid != "custom"
+        ]
+        self._preset_ids = [pid for pid, _ in choices]
+        for _pid, lbl in choices:
+            self.game_combo.addItem(lbl)
+        self.game_combo.currentIndexChanged.connect(self._on_game_changed)
+        form.addRow("Target Game:", self.game_combo)
+
+        self.app_edit = QtWidgets.QLineEdit(initial_app_id or "108600")
+        self.app_edit.setObjectName("DarkInput")
+        self.app_edit.setFixedWidth(140)
+        form.addRow("Steam App ID:", self.app_edit)
+        layout.addLayout(form)
+
+        if initial_app_id in self._preset_ids:
+            self.game_combo.setCurrentIndex(self._preset_ids.index(initial_app_id))
+        elif "108600" in self._preset_ids:
+            self.game_combo.setCurrentIndex(self._preset_ids.index("108600"))
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        import_btn = QtWidgets.QPushButton("📥 Import to Vault")
+        import_btn.setObjectName("PrimaryBtn")
+        import_btn.clicked.connect(self.accept)
+        btns.addWidget(import_btn)
+        btns.addStretch(1)
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+
+    def _browse(self) -> None:
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Folder Containing Workshop Mods", self.src_edit.text().strip()
+        )
+        if chosen:
+            self.src_edit.setText(chosen)
+
+    def _on_game_changed(self, idx: int) -> None:
+        if 0 <= idx < len(self._preset_ids):
+            self.app_edit.setText(self._preset_ids[idx])
+
+
 class MainWindow(QtWidgets.QMainWindow):
     """Dark Bento-dashboard GUI for Steam Workshop Downloader."""
 
@@ -1324,6 +1796,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._latest_update: UpdateInfo | None = None
         self._checking_updates: bool = False
         self._loading_settings = False
+        self._vault_profiles: list[dict] = []
 
         self.runner = SteamCMDRunner(
             steamcmd_dir=STEAMCMD_DIR,
@@ -1361,6 +1834,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.signals.worker_failed.connect(self._on_worker_failed)
         self.signals.update_check_finished.connect(self._on_update_check_finished)
         self.signals.update_check_failed.connect(self._on_update_check_failed)
+        self.signals.vault_deploy_finished.connect(self._on_vault_deploy_finished)
+        self.signals.vault_import_finished.connect(self._on_vault_import_finished)
+        self.signals.vault_prune_finished.connect(self._on_vault_prune_finished)
 
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
         if event.mimeData().hasUrls() or event.mimeData().hasText():
@@ -1419,6 +1895,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.nav_dash_btn.setToolTip("Dashboard")
         self.nav_dash_btn.clicked.connect(lambda: self._switch_page(0))
         rail_layout.addWidget(self.nav_dash_btn, alignment=QtCore.Qt.AlignmentFlag.AlignHCenter)
+
+        self.nav_vault_btn = QtWidgets.QPushButton("📦")
+        self.nav_vault_btn.setObjectName("RailBtn")
+        self.nav_vault_btn.setCheckable(True)
+        self.nav_vault_btn.setFixedSize(38, 38)
+        self.nav_vault_btn.setToolTip("Vault & Profiles")
+        self.nav_vault_btn.clicked.connect(lambda: self._switch_page(2))
+        rail_layout.addWidget(self.nav_vault_btn, alignment=QtCore.Qt.AlignmentFlag.AlignHCenter)
 
         self.nav_settings_btn = QtWidgets.QPushButton("⚙")
         self.nav_settings_btn.setObjectName("RailBtn")
@@ -1519,10 +2003,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         content_layout.addLayout(header)
 
-        # Stacked Pages (0 = Dashboard, 1 = Settings)
+        # Stacked Pages (0 = Dashboard, 1 = Settings, 2 = Vault & Profiles)
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._build_dashboard_page())
         self.pages.addWidget(self._build_settings_page())
+        self.pages.addWidget(self._build_vault_page())
         content_layout.addWidget(self.pages, stretch=1)
 
         # Bottom Watermark / GitHub / Status Footer
@@ -1633,14 +2118,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.setObjectName("HeaderCombo")
-        self.preset_combo.setMinimumWidth(185)
+        self.preset_combo.setMinimumWidth(160)
         self.preset_combo.setToolTip("Auto-detect mod folder for supported games")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_selected)
         row2.addWidget(self.preset_combo)
 
         self.dest_edit = QtWidgets.QLineEdit()
         self.dest_edit.setObjectName("DarkInput")
-        self.dest_edit.setMinimumWidth(220)
+        self.dest_edit.setMinimumWidth(160)
         self.dest_edit.setPlaceholderText("Destination folder for downloaded mods...")
         row2.addWidget(self.dest_edit, stretch=1)
 
@@ -1668,6 +2153,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.skip_chk.setChecked(True)
         self.skip_chk.toggled.connect(self._save_settings)
         row2.addWidget(self.skip_chk)
+
+        self.clean_switch_chk = QtWidgets.QCheckBox("Clean Switch")
+        self.clean_switch_chk.setObjectName("DarkCheck")
+        self.clean_switch_chk.setChecked(True)
+        self.clean_switch_chk.setToolTip(
+            "Remove old collection mods & back up untracked manual mods when switching packs (pinned mods stay safe)"
+        )
+        self.clean_switch_chk.toggled.connect(self._save_settings)
+        row2.addWidget(self.clean_switch_chk)
 
         ctrl_layout.addLayout(row2)
 
@@ -2092,6 +2586,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.steam_api_key_edit.editingFinished.connect(self._save_settings)
         eng_layout.addRow(self._make_form_label("Steam Web API Key (optional):"), self.steam_api_key_edit)
 
+        vault_row = QtWidgets.QHBoxLayout()
+        vault_row.setSpacing(8)
+        self.vault_dir_edit = QtWidgets.QLineEdit()
+        self.vault_dir_edit.setObjectName("DarkInput")
+        self.vault_dir_edit.setPlaceholderText(str(get_default_vault_dir(DATA_DIR)))
+        self.vault_dir_edit.editingFinished.connect(self._on_vault_dir_changed)
+        vault_row.addWidget(self.vault_dir_edit, stretch=1)
+
+        self.vault_browse_btn = QtWidgets.QPushButton("Browse...")
+        self.vault_browse_btn.setObjectName("SecondaryBtn")
+        self.vault_browse_btn.clicked.connect(self._on_browse_vault_dir)
+        vault_row.addWidget(self.vault_browse_btn)
+
+        self.vault_reset_btn = QtWidgets.QPushButton("Reset")
+        self.vault_reset_btn.setObjectName("SecondaryBtn")
+        self.vault_reset_btn.clicked.connect(self._on_reset_vault_dir)
+        vault_row.addWidget(self.vault_reset_btn)
+
+        eng_layout.addRow(self._make_form_label("Smart Mod Vault directory:"), vault_row)
+
         outer.addWidget(eng_card)
 
         # Card 2: Optional Steam Account
@@ -2182,6 +2696,189 @@ class MainWindow(QtWidgets.QMainWindow):
 
         outer.addWidget(support_card)
         outer.addStretch(1)
+        return page
+
+    def _build_vault_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(12)
+
+        # Card 1: Active Game Profile
+        active_card = QtWidgets.QFrame()
+        active_card.setObjectName("BentoCard")
+        active_layout = QtWidgets.QVBoxLayout(active_card)
+        active_layout.setContentsMargins(16, 14, 16, 14)
+        active_layout.setSpacing(10)
+
+        active_hdr = QtWidgets.QHBoxLayout()
+        active_hdr.setSpacing(8)
+        cap1 = QtWidgets.QLabel("ACTIVE GAME PROFILE")
+        cap1.setObjectName("CardCaption")
+        active_hdr.addWidget(cap1)
+        active_hdr.addStretch(1)
+
+        self.vault_active_dir_label = QtWidgets.QLabel("")
+        self.vault_active_dir_label.setObjectName("InfoBadge")
+        active_hdr.addWidget(self.vault_active_dir_label)
+
+        self.vault_refresh_btn = QtWidgets.QPushButton("↻ Refresh")
+        self.vault_refresh_btn.setObjectName("GhostBtnSmall")
+        self.vault_refresh_btn.clicked.connect(self._refresh_vault_page)
+        active_hdr.addWidget(self.vault_refresh_btn)
+        active_layout.addLayout(active_hdr)
+
+        self.vault_active_title_label = QtWidgets.QLabel(
+            "No active collection profile tracked in current destination folder"
+        )
+        self.vault_active_title_label.setObjectName("ActiveTitle")
+        self.vault_active_title_label.setStyleSheet(
+            "color: #f8fafc; font-size: 15px; font-weight: 700; background: transparent;"
+        )
+        self.vault_active_title_label.setWordWrap(True)
+        active_layout.addWidget(self.vault_active_title_label)
+
+        self.vault_active_meta_label = QtWidgets.QLabel(
+            "Deploy a collection from the library below or download a pack on the Dashboard."
+        )
+        self.vault_active_meta_label.setObjectName("MetricSub")
+        active_layout.addWidget(self.vault_active_meta_label)
+
+        profile_btns = QtWidgets.QHBoxLayout()
+        profile_btns.setSpacing(8)
+
+        self.vault_copy_pz_btn = QtWidgets.QPushButton("📋 Copy PZ Mods Config")
+        self.vault_copy_pz_btn.setObjectName("SecondaryBtn")
+        self.vault_copy_pz_btn.setToolTip(
+            "Copy WorkshopItems=... and Mods=... lines for Project Zomboid server/host configs"
+        )
+        self.vault_copy_pz_btn.clicked.connect(self._on_copy_pz_config)
+        profile_btns.addWidget(self.vault_copy_pz_btn)
+
+        self.vault_save_pz_btn = QtWidgets.QPushButton("💾 Save PZ Mod Preset")
+        self.vault_save_pz_btn.setObjectName("SecondaryBtn")
+        self.vault_save_pz_btn.setToolTip(
+            "Write/update Project Zomboid's Lua/saved_modlists.txt preset for 1-click in-game activation"
+        )
+        self.vault_save_pz_btn.clicked.connect(self._on_save_pz_preset)
+        profile_btns.addWidget(self.vault_save_pz_btn)
+
+        self.vault_pin_mods_btn = QtWidgets.QPushButton("📌 Pin Manual Mods")
+        self.vault_pin_mods_btn.setObjectName("SecondaryBtn")
+        self.vault_pin_mods_btn.setToolTip(
+            "Choose local/manual mod folders (.workshopsync_keep.json) that Clean Switch will never touch"
+        )
+        self.vault_pin_mods_btn.clicked.connect(self._on_pin_manual_mods)
+        profile_btns.addWidget(self.vault_pin_mods_btn)
+
+        self.vault_restore_backup_btn = QtWidgets.QPushButton("⏪ Restore Backup")
+        self.vault_restore_backup_btn.setObjectName("SecondaryBtn")
+        self.vault_restore_backup_btn.setToolTip(
+            "Restore untracked manual mods backed up by Clean Switch"
+        )
+        self.vault_restore_backup_btn.clicked.connect(self._on_restore_backup)
+        profile_btns.addWidget(self.vault_restore_backup_btn)
+
+        profile_btns.addStretch(1)
+        active_layout.addLayout(profile_btns)
+        outer.addWidget(active_card)
+
+        # Card 2: Organized Collections Library
+        lib_card = QtWidgets.QFrame()
+        lib_card.setObjectName("BentoCard")
+        lib_layout = QtWidgets.QVBoxLayout(lib_card)
+        lib_layout.setContentsMargins(16, 14, 16, 14)
+        lib_layout.setSpacing(10)
+
+        lib_hdr = QtWidgets.QHBoxLayout()
+        lib_hdr.setSpacing(8)
+        cap2 = QtWidgets.QLabel("ORGANIZED COLLECTIONS LIBRARY")
+        cap2.setObjectName("CardCaption")
+        lib_hdr.addWidget(cap2)
+
+        self.vault_lib_count_label = QtWidgets.QLabel("0 profiles")
+        self.vault_lib_count_label.setObjectName("DeltaPillNeutral")
+        lib_hdr.addWidget(self.vault_lib_count_label)
+        lib_hdr.addStretch(1)
+
+        self.vault_switch_btn = QtWidgets.QPushButton("⚡ Clean Switch && Install")
+        self.vault_switch_btn.setObjectName("PrimaryBtn")
+        self.vault_switch_btn.setToolTip(
+            "Cleanly switch the game's mods folder to the selected collection using cached Vault mods first"
+        )
+        self.vault_switch_btn.clicked.connect(lambda: self._on_vault_clean_switch())
+        lib_hdr.addWidget(self.vault_switch_btn)
+
+        self.vault_load_dash_btn = QtWidgets.QPushButton("Load in Dashboard")
+        self.vault_load_dash_btn.setObjectName("SecondaryBtn")
+        self.vault_load_dash_btn.clicked.connect(lambda: self._on_vault_load_in_dashboard())
+        lib_hdr.addWidget(self.vault_load_dash_btn)
+
+        self.vault_delete_prof_btn = QtWidgets.QPushButton("Delete Profile")
+        self.vault_delete_prof_btn.setObjectName("SecondaryBtn")
+        self.vault_delete_prof_btn.clicked.connect(lambda: self._on_vault_delete_profile())
+        lib_hdr.addWidget(self.vault_delete_prof_btn)
+        lib_layout.addLayout(lib_hdr)
+
+        self.vault_collections_table = QtWidgets.QTableWidget(0, 5)
+        self.vault_collections_table.setObjectName("ModsTable")
+        self.vault_collections_table.setHorizontalHeaderLabels(
+            ["Collection", "Game / App", "Vault Cached", "Status", "Actions"]
+        )
+        self.vault_collections_table.verticalHeader().setVisible(False)
+        self.vault_collections_table.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.vault_collections_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.vault_collections_table.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.vault_collections_table.setShowGrid(False)
+        self.vault_collections_table.itemSelectionChanged.connect(self._update_vault_selection_buttons)
+        self.vault_collections_table.cellDoubleClicked.connect(
+            lambda r, _c: self._on_vault_load_in_dashboard(row=r)
+        )
+
+        vhdr = self.vault_collections_table.horizontalHeader()
+        vhdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        vhdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        vhdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        vhdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        vhdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        self.vault_collections_table.setColumnWidth(1, 185)
+        self.vault_collections_table.setColumnWidth(2, 130)
+        self.vault_collections_table.setColumnWidth(3, 150)
+        self.vault_collections_table.setColumnWidth(4, 260)
+
+        lib_layout.addWidget(self.vault_collections_table, stretch=1)
+        outer.addWidget(lib_card, stretch=1)
+
+        # Card 3: Vault Storage Footer Bar
+        storage_card = QtWidgets.QFrame()
+        storage_card.setObjectName("BentoCard")
+        storage_layout = QtWidgets.QHBoxLayout(storage_card)
+        storage_layout.setContentsMargins(16, 12, 16, 12)
+        storage_layout.setSpacing(10)
+
+        self.vault_stats_label = QtWidgets.QLabel(
+            "Vault Storage: 0 cached mods · 0 B · 0 unused"
+        )
+        self.vault_stats_label.setObjectName("InfoBadge")
+        storage_layout.addWidget(self.vault_stats_label, stretch=1)
+
+        self.vault_import_btn = QtWidgets.QPushButton("📥 Import Folder to Vault")
+        self.vault_import_btn.setObjectName("SecondaryBtn")
+        self.vault_import_btn.clicked.connect(self._on_import_folder_to_vault)
+        storage_layout.addWidget(self.vault_import_btn)
+
+        self.vault_prune_btn = QtWidgets.QPushButton("🧹 Prune Unused Mods")
+        self.vault_prune_btn.setObjectName("SecondaryBtn")
+        self.vault_prune_btn.clicked.connect(self._on_prune_unused_vault)
+        storage_layout.addWidget(self.vault_prune_btn)
+
+        outer.addWidget(storage_card)
         return page
 
     @staticmethod
@@ -2619,6 +3316,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pages.setCurrentIndex(index)
         self.nav_dash_btn.setChecked(index == 0)
         self.nav_settings_btn.setChecked(index == 1)
+        self.nav_vault_btn.setChecked(index == 2)
+        if index == 2:
+            self._refresh_vault_page()
 
     def _switch_side_tab(self, index: int) -> None:
         self.side_stack.setCurrentIndex(index)
@@ -2643,6 +3343,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             default_dest = str(Path.home() / "Downloads" / "WorkshopMods")
             self.dest_edit.setText(default_dest)
+            self.vault_dir_edit.setText(str(get_default_vault_dir(DATA_DIR)))
             if not SETTINGS_PATH.is_file():
                 return
             try:
@@ -2651,12 +3352,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             if isinstance(data.get("dest_dir"), str) and data["dest_dir"].strip():
                 self.dest_edit.setText(data["dest_dir"].strip())
+            if isinstance(data.get("vault_dir"), str) and data["vault_dir"].strip():
+                self.vault_dir_edit.setText(data["vault_dir"].strip())
             layout_code = str(data.get("layout") or "")
             layout_code = CODE_ALIASES.get(layout_code, layout_code)
             if layout_code in CODE_TO_INDEX:
                 self.layout_combo.setCurrentIndex(CODE_TO_INDEX[layout_code])
             if isinstance(data.get("skip_existing"), bool):
                 self.skip_chk.setChecked(data["skip_existing"])
+            if isinstance(data.get("clean_switch_enabled"), bool):
+                self.clean_switch_chk.setChecked(data["clean_switch_enabled"])
             if isinstance(data.get("batch_size"), int) and 5 <= data["batch_size"] <= 100:
                 self.batch_spin.setValue(data["batch_size"])
             if isinstance(data.get("max_retries"), int) and 1 <= data["max_retries"] <= 10:
@@ -2686,6 +3391,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._record_known_dir(str(Path.home() / "Downloads" / "WorkshopMods"))
         self._record_known_dir(self.dest_edit.text().strip())
 
+    def _current_vault_dir(self) -> Path:
+        raw = self.vault_dir_edit.text().strip() if hasattr(self, "vault_dir_edit") else ""
+        return Path(raw) if raw else get_default_vault_dir(DATA_DIR)
+
+    def _current_dest_dir(self) -> Path:
+        raw = self.dest_edit.text().strip()
+        return Path(raw or str(Path.home() / "Downloads" / "WorkshopMods"))
+
     def _current_layout_code(self) -> str:
         idx = max(0, self.layout_combo.currentIndex())
         return LAYOUT_OPTIONS[idx][0] if idx < len(LAYOUT_OPTIONS) else "game_native"
@@ -2695,8 +3408,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         payload = {
             "dest_dir": self.dest_edit.text().strip(),
+            "vault_dir": self.vault_dir_edit.text().strip() if hasattr(self, "vault_dir_edit") else "",
             "layout": self._current_layout_code(),
             "skip_existing": bool(self.skip_chk.isChecked()),
+            "clean_switch_enabled": bool(self.clean_switch_chk.isChecked()),
             "batch_size": int(self.batch_spin.value()),
             "max_retries": int(self.retries_spin.value()),
             "play_sound": bool(self.sound_chk.isChecked()),
@@ -2838,12 +3553,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.save_preset_btn.setEnabled(idle)
         self.fix_folder_btn.setEnabled(idle)
         self.skip_chk.setEnabled(idle)
+        self.clean_switch_chk.setEnabled(idle)
         self.layout_combo.setEnabled(idle)
         self.batch_spin.setEnabled(idle)
         self.retries_spin.setEnabled(idle)
         self.sound_chk.setEnabled(idle)
         self.auto_setup_chk.setEnabled(idle)
         self.steam_api_key_edit.setEnabled(idle)
+        if hasattr(self, "vault_dir_edit"):
+            self.vault_dir_edit.setEnabled(idle)
+            self.vault_browse_btn.setEnabled(idle)
+            self.vault_reset_btn.setEnabled(idle)
+        if hasattr(self, "vault_import_btn"):
+            self.vault_copy_pz_btn.setEnabled(idle)
+            self.vault_save_pz_btn.setEnabled(idle)
+            self.vault_pin_mods_btn.setEnabled(idle)
+            self.vault_restore_backup_btn.setEnabled(idle)
+            self.vault_refresh_btn.setEnabled(idle)
+            self.vault_import_btn.setEnabled(idle)
+            self.vault_prune_btn.setEnabled(idle)
+            self._update_vault_selection_buttons()
         self.use_login_chk.setEnabled(idle)
         self.username_edit.setEnabled(idle and self.use_login_chk.isChecked())
         self.password_edit.setEnabled(idle and self.use_login_chk.isChecked())
@@ -3162,6 +3891,52 @@ class MainWindow(QtWidgets.QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    @staticmethod
+    def _collection_id_for_result(result: CollectionResult) -> str:
+        import re as _re
+
+        src_id = str(result.source_id or "").strip()
+        if src_id and src_id.lower() != "custom":
+            return src_id
+        slug = _re.sub(r"[^a-z0-9]+", "-", (result.title or "collection").lower()).strip("-")
+        slug = slug[:40] or "collection"
+        app_part = str(result.app_id or "0").strip() or "0"
+        return f"{app_part}-{slug}"
+
+    def _resolve_effective_target(
+        self, app_id: str, apply_to_ui: bool = False
+    ) -> tuple[Path, str, tuple[str, ...], str]:
+        dest_dir = self._current_dest_dir()
+        layout_code = self._current_layout_code()
+        _gname, detected_path, preset = detect_game_mod_dir(app_id, self._custom_presets)
+        unwrap = preset.unwrap_subdirs if preset else ()
+        strategy = preset.strategy if preset else ""
+
+        effective_dest = dest_dir
+        effective_layout = layout_code
+        default_dest_norm = os.path.normcase(
+            os.path.normpath(str(Path.home() / "Downloads" / "WorkshopMods"))
+        )
+        cur_dest_norm = os.path.normcase(os.path.normpath(str(dest_dir)))
+        if (
+            self.auto_setup_chk.isChecked()
+            and detected_path is not None
+            and preset is not None
+            and cur_dest_norm == default_dest_norm
+        ):
+            effective_dest = detected_path
+            effective_layout = preset.default_layout
+            if apply_to_ui:
+                self._loading_settings = True
+                self.dest_edit.setText(str(effective_dest))
+                if effective_layout in CODE_TO_INDEX:
+                    self.layout_combo.setCurrentIndex(CODE_TO_INDEX[effective_layout])
+                if preset.app_id in self._preset_ids:
+                    self.preset_combo.setCurrentIndex(self._preset_ids.index(preset.app_id))
+                self._loading_settings = False
+                self._save_settings()
+        return effective_dest, effective_layout, unwrap, strategy
+
     def _on_download_clicked(self) -> None:
         raw_input = self.url_edit.text().strip()
         dest_text = self.dest_edit.text().strip()
@@ -3181,6 +3956,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         explicit_items: list[WorkshopItem] | None = None
+        clean_switch = False
+        backup_untracked = True
         if self._current_result and (
             self._loaded_url_key == raw_input or self._current_result.source_id == raw_input
         ):
@@ -3196,12 +3973,40 @@ class MainWindow(QtWidgets.QMainWindow):
                 explicit_items = [
                     it for it in self._current_result.items if it.item_id in selected_ids
                 ]
+            elif self.clean_switch_chk.isChecked():
+                effective_dest, _eff_layout, _unwrap, _strategy = self._resolve_effective_target(
+                    self._current_result.app_id
+                )
+                active = read_active_game_profile(effective_dest)
+                target_col_id = self._collection_id_for_result(self._current_result)
+                active_col_id = str(active.get("collection_id") or "") if active else ""
+                if active is None or active_col_id != target_col_id:
+                    preview = preview_clean_switch(
+                        effective_dest,
+                        self._current_result.app_id,
+                        self._current_result.items,
+                        self._current_vault_dir(),
+                    )
+                    if preview.get("remove_paths") or preview.get("backup_paths"):
+                        dlg = CleanSwitchConfirmDialog(
+                            self,
+                            self._current_result.title,
+                            effective_dest,
+                            preview,
+                            len(self._current_result.items),
+                        )
+                        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                            return
+                        clean_switch = True
+                        backup_untracked = dlg.backup_untracked()
 
         self._save_settings()
         self._start_download(
             raw_input=raw_input,
             retry_only=False,
             explicit_items=explicit_items,
+            clean_switch=clean_switch,
+            backup_untracked=backup_untracked,
         )
 
     def _on_retry_clicked(self) -> None:
@@ -3215,6 +4020,8 @@ class MainWindow(QtWidgets.QMainWindow):
         raw_input: str,
         retry_only: bool,
         explicit_items: list[WorkshopItem] | None = None,
+        clean_switch: bool = False,
+        backup_untracked: bool = True,
     ) -> None:
         use_login = self.use_login_chk.isChecked()
         username = self.username_edit.text().strip() if use_login else "anonymous"
@@ -3227,8 +4034,8 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
 
-        dest_dir = Path(self.dest_edit.text().strip())
-        layout_code = self._current_layout_code()
+        dest_dir = self._current_dest_dir()
+        vault_dir = self._current_vault_dir()
         skip_existing = self.skip_chk.isChecked()
         batch_size = int(self.batch_spin.value())
         max_retries = int(self.retries_spin.value())
@@ -3280,26 +4087,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     target_items = list(result.items)
 
-                _gname, detected_path, preset = detect_game_mod_dir(
-                    result.app_id, self._custom_presets
+                effective_dest, effective_layout, unwrap, strategy = self._resolve_effective_target(
+                    result.app_id
                 )
-                unwrap = preset.unwrap_subdirs if preset else ()
-                strategy = preset.strategy if preset else ""
 
-                effective_dest = dest_dir
-                effective_layout = layout_code
-                default_dest_norm = os.path.normcase(
-                    os.path.normpath(str(Path.home() / "Downloads" / "WorkshopMods"))
-                )
-                cur_dest_norm = os.path.normcase(os.path.normpath(str(dest_dir)))
-                if (
-                    self.auto_setup_chk.isChecked()
-                    and detected_path is not None
-                    and preset is not None
-                    and cur_dest_norm == default_dest_norm
-                ):
-                    effective_dest = detected_path
-                    effective_layout = preset.default_layout
+                profile_id = self._collection_id_for_result(result)
+                try:
+                    prof = register_collection_profile(vault_dir, result, source_url=raw_input)
+                    profile_id = str(prof.get("collection_id") or profile_id)
+                except Exception:
+                    pass
+
+                if clean_switch:
+                    self.signals.status_changed.emit("Running Clean Switch on game mods folder...")
+                    clean_game_mods_folder(
+                        effective_dest,
+                        result.app_id,
+                        vault_dir,
+                        backup_untracked=backup_untracked,
+                    )
 
                 search_dirs: list[Path] = [Path(p) for p in self._known_download_dirs]
                 default_dl = Path.home() / "Downloads" / "WorkshopMods"
@@ -3323,12 +4129,61 @@ class MainWindow(QtWidgets.QMainWindow):
                     all_items_for_collision=result.items,
                     strategy=strategy,
                     local_search_dirs=search_dirs,
+                    vault_dir=vault_dir,
                 )
+
+                if not summary.cancelled:
+                    self._sync_active_profile_for_result(
+                        effective_dest,
+                        result,
+                        effective_layout,
+                        collection_id=profile_id,
+                    )
+
                 self.signals.download_finished.emit(summary)
             except Exception as exc:
                 self.signals.worker_failed.emit(str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _sync_active_profile_for_result(
+        self,
+        dest_dir: Path,
+        result: CollectionResult,
+        layout: str,
+        collection_id: str = "",
+    ) -> None:
+        """Update .workshopsync_active.json in dest_dir to reflect currently installed items."""
+        try:
+            status_map = check_items_local_status(dest_dir, result.app_id, result.items, layout)
+            installed_ids: list[str] = []
+            deployed_paths: list[Path] = []
+            pz_mod_ids: list[str] = []
+            seen_pz: set[str] = set()
+            for it in result.items:
+                st, paths = status_map.get(it.item_id, ("missing", []))
+                if st in ("installed", "update_available") and paths:
+                    installed_ids.append(it.item_id)
+                    deployed_paths.extend(paths)
+                    if (it.app_id or result.app_id) == "108600":
+                        for p in paths:
+                            if p.is_dir():
+                                for mid in parse_pz_mod_ids(p):
+                                    if mid not in seen_pz:
+                                        seen_pz.add(mid)
+                                        pz_mod_ids.append(mid)
+            if installed_ids:
+                write_active_game_profile(
+                    dest_dir,
+                    collection_id=collection_id or self._collection_id_for_result(result),
+                    title=result.title,
+                    app_id=result.app_id,
+                    deployed_paths=deployed_paths,
+                    item_ids=installed_ids,
+                    pz_mod_ids=pz_mod_ids,
+                )
+        except Exception:
+            pass
 
     def _on_stop_clicked(self) -> None:
         if not self._is_busy:
@@ -3351,8 +4206,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._current_result.items,
             self._current_layout_code(),
         )
+        vault_map = check_vault_status(
+            self._current_vault_dir(),
+            self._current_result.app_id,
+            self._current_result.items,
+        )
         installed_cnt = 0
         updates_cnt = 0
+        vault_cnt = 0
         for item in self._current_result.items:
             state, _paths = status_map.get(item.item_id, ("missing", []))
             if state == "installed":
@@ -3364,10 +4225,17 @@ class MainWindow(QtWidgets.QMainWindow):
             elif state == "empty_corrupted":
                 self._set_item_status(item.item_id, "Empty / Corrupted")
             else:
-                self._set_item_status(item.item_id, "Queued")
-        self._update_collection_banner(installed_cnt, updates_cnt)
+                v_state, _v_path = vault_map.get(item.item_id, ("missing", None))
+                if v_state == "cached":
+                    vault_cnt += 1
+                    self._set_item_status(item.item_id, "In Vault (Instant)")
+                else:
+                    self._set_item_status(item.item_id, "Queued")
+        self._update_collection_banner(installed_cnt, updates_cnt, vault_cnt)
 
-    def _update_collection_banner(self, installed_cnt: int = 0, updates_cnt: int = 0) -> None:
+    def _update_collection_banner(
+        self, installed_cnt: int = 0, updates_cnt: int = 0, vault_cnt: int = 0
+    ) -> None:
         if not self._current_result:
             return
         total_bytes = sum(it.file_size for it in self._current_result.items)
@@ -3381,6 +4249,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ]
         if installed_cnt > 0:
             parts.append(f"{installed_cnt} installed")
+        if vault_cnt > 0:
+            parts.append(f"{vault_cnt} in Vault")
         if updates_cnt > 0:
             parts.append(f"{updates_cnt} updates")
         self.collection_badge.setText(" · ".join(parts))
@@ -3523,6 +4393,8 @@ class MainWindow(QtWidgets.QMainWindow):
     @staticmethod
     def _color_for_status(status: str) -> str:
         low = status.lower()
+        if low.startswith("in vault"):
+            return "#2dd4bf"
         if low in ("done", "downloaded") or low.startswith("installed"):
             return "#34d399"
         if low.startswith("skipped"):
@@ -3872,6 +4744,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._loaded_url_key = self.url_edit.text().strip() or source_key
         self._populate_table(res)
         auto_msg = self._try_auto_configure_game(res.app_id)
+        if res.items:
+            try:
+                register_collection_profile(
+                    self._current_vault_dir(), res, source_url=self._loaded_url_key
+                )
+            except Exception:
+                pass
         self._refresh_local_statuses()
         self._update_suggested_preset_banner()
         self._set_status_pill("Ready", "done")
@@ -4031,6 +4910,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._loaded_url_key = incoming.source_id
             self._populate_table(incoming)
             auto_msg = self._try_auto_configure_game(incoming.app_id)
+            if incoming.items:
+                try:
+                    register_collection_profile(self._current_vault_dir(), incoming)
+                except Exception:
+                    pass
             self._refresh_local_statuses()
             self._update_suggested_preset_banner()
             self._set_status_pill("Ready", "done")
@@ -4055,6 +4939,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if added_count > 0:
             self._current_result.is_collection = True
             self._sync_table_rows_with_current_result(checked_ids)
+            try:
+                register_collection_profile(
+                    self._current_vault_dir(),
+                    self._current_result,
+                    source_url=self.url_edit.text().strip(),
+                )
+            except Exception:
+                pass
             self._refresh_local_statuses()
         self._set_status_pill("Ready", "done")
         dup_note = f" ({skipped_dups} already in pack)" if skipped_dups else ""
@@ -4156,6 +5048,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_table(result)
         auto_msg = self._try_auto_configure_game(result.app_id)
         self._record_collection(raw_input, result, self.dest_edit.text().strip())
+        if result.items:
+            try:
+                register_collection_profile(
+                    self._current_vault_dir(), result, source_url=raw_input
+                )
+            except Exception:
+                pass
         if standalone:
             self._is_busy = False
             self._refresh_local_statuses()
@@ -4176,6 +5075,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.speed_badge.setText("COMPLETE" if not summary.failed_ids else "FINISHED")
         self._refresh_controls()
         self._refresh_breakdown()
+        if self.pages.currentIndex() == 2:
+            self._refresh_vault_page()
 
         if summary.cancelled:
             self._set_status_pill("Stopped", "error")
@@ -4341,6 +5242,567 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         dlg = UpdateDialog(self, self._latest_update)
         dlg.exec()
+
+    # ── Smart Mod Vault & Clean Switch Handlers ────────────────────────────────
+
+    def _resolve_game_name(self, app_id: str) -> str:
+        aid = str(app_id or "").strip()
+        if not aid:
+            return "Unknown Game"
+        if aid in self._custom_presets:
+            return str(self._custom_presets[aid].get("name") or f"App {aid}")
+        if aid in GAME_PRESETS:
+            return GAME_PRESETS[aid].name
+        gname, _dpath, _preset = detect_game_mod_dir(aid, self._custom_presets)
+        return gname or f"App {aid}"
+
+    def _on_browse_vault_dir(self) -> None:
+        initial = str(self._current_vault_dir())
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            "Select Smart Mod Vault Directory",
+            initial if Path(initial).exists() else str(DATA_DIR),
+        )
+        if chosen:
+            self.vault_dir_edit.setText(chosen)
+            self._on_vault_dir_changed()
+
+    def _on_reset_vault_dir(self) -> None:
+        self.vault_dir_edit.setText(str(get_default_vault_dir(DATA_DIR)))
+        self._on_vault_dir_changed()
+
+    def _on_vault_dir_changed(self) -> None:
+        self._save_settings()
+        self._refresh_local_statuses()
+        if self.pages.currentIndex() == 2:
+            self._refresh_vault_page()
+
+    def _selected_vault_profile(self, row: int | None = None) -> dict | None:
+        target_row = row if row is not None else self.vault_collections_table.currentRow()
+        if target_row < 0 or target_row >= len(self._vault_profiles):
+            return None
+        return self._vault_profiles[target_row]
+
+    def _update_vault_selection_buttons(self) -> None:
+        if not hasattr(self, "vault_collections_table"):
+            return
+        idle = not self._is_busy
+        has_sel = self._selected_vault_profile() is not None
+        self.vault_switch_btn.setEnabled(idle and has_sel)
+        self.vault_load_dash_btn.setEnabled(idle and has_sel)
+        self.vault_delete_prof_btn.setEnabled(idle and has_sel)
+
+    def _refresh_vault_page(self) -> None:
+        if not hasattr(self, "vault_collections_table"):
+            return
+        dest_dir = self._current_dest_dir()
+        vault_dir = self._current_vault_dir()
+        self.vault_active_dir_label.setText(str(dest_dir))
+
+        active = read_active_game_profile(dest_dir)
+        kept = read_kept_mod_names(dest_dir)
+        active_cid = ""
+        if active:
+            active_cid = str(active.get("collection_id") or "")
+            gname = self._resolve_game_name(str(active.get("app_id") or ""))
+            col_title = str(active.get("title") or "Active Collection")
+            item_ids = active.get("item_ids") or []
+            pz_ids = active.get("pz_mod_ids") or []
+            self.vault_active_title_label.setText(
+                f"Active in {gname}: {col_title} ({len(item_ids)} mods)"
+            )
+            self.vault_active_meta_label.setText(
+                f"Activated: {active.get('activated_at') or '—'}  ·  "
+                f"Pinned Manual Mods: {len(kept)}  ·  PZ Mod IDs: {len(pz_ids)}"
+            )
+        else:
+            self.vault_active_title_label.setText(
+                f"No active collection profile in {dest_dir.name or dest_dir}"
+            )
+            self.vault_active_meta_label.setText(
+                f"Pinned Manual Mods: {len(kept)}  ·  "
+                "Deploy a collection below or download on the Dashboard to track it."
+            )
+
+        self._vault_profiles = list_collection_profiles(vault_dir)
+        self.vault_lib_count_label.setText(
+            f"{len(self._vault_profiles)} profile{'s' if len(self._vault_profiles) != 1 else ''}"
+        )
+
+        self.vault_collections_table.setUpdatesEnabled(False)
+        self.vault_collections_table.setRowCount(len(self._vault_profiles))
+        for row, prof in enumerate(self._vault_profiles):
+            cid = str(prof.get("collection_id") or "")
+            title = str(prof.get("title") or cid or "Saved Collection")
+            app_id = str(prof.get("app_id") or "")
+            gname = self._resolve_game_name(app_id)
+            game_disp = f"{gname} ({app_id})" if app_id and gname != f"App {app_id}" else (gname or "Unknown")
+
+            item_count = int(prof.get("item_count") or 0)
+            cached_count = int(prof.get("cached_count") or 0)
+            update_count = int(prof.get("update_count") or 0)
+            missing_count = int(prof.get("missing_count") or 0)
+
+            c0 = QtWidgets.QTableWidgetItem(title)
+            c0.setData(QtCore.Qt.ItemDataRole.UserRole, cid)
+            c0.setToolTip(str(prof.get("source_url") or title))
+
+            c1 = QtWidgets.QTableWidgetItem(game_disp)
+            c2 = QtWidgets.QTableWidgetItem(f"{cached_count} / {item_count} cached")
+            c2.setToolTip(
+                f"Cached: {cached_count}, Updates: {update_count}, Missing: {missing_count}"
+            )
+
+            if active_cid and cid == active_cid:
+                st_text = "● Active"
+                st_color = "#34d399"
+            elif item_count > 0 and missing_count == 0 and update_count == 0:
+                st_text = "Ready (Instant)"
+                st_color = "#2dd4bf"
+            elif update_count > 0:
+                st_text = f"{update_count} update(s)"
+                st_color = "#fbbf24"
+            else:
+                st_text = f"{missing_count} to download"
+                st_color = "#94a3b8"
+
+            c3 = QtWidgets.QTableWidgetItem(st_text)
+            c3.setForeground(QtGui.QColor(st_color))
+
+            self.vault_collections_table.setItem(row, 0, c0)
+            self.vault_collections_table.setItem(row, 1, c1)
+            self.vault_collections_table.setItem(row, 2, c2)
+            self.vault_collections_table.setItem(row, 3, c3)
+
+            act_wrap = QtWidgets.QWidget()
+            act_wrap.setStyleSheet("background: transparent;")
+            act_lay = QtWidgets.QHBoxLayout(act_wrap)
+            act_lay.setContentsMargins(4, 2, 4, 2)
+            act_lay.setSpacing(6)
+
+            sw_btn = QtWidgets.QPushButton("⚡ Switch && Install")
+            sw_btn.setObjectName("GhostBtnSmall")
+            sw_btn.setEnabled(not self._is_busy)
+            sw_btn.clicked.connect(lambda _c=False, r=row: self._on_vault_clean_switch(row=r))
+            act_lay.addWidget(sw_btn)
+
+            ld_btn = QtWidgets.QPushButton("Load")
+            ld_btn.setObjectName("GhostBtnSmall")
+            ld_btn.setEnabled(not self._is_busy)
+            ld_btn.clicked.connect(lambda _c=False, r=row: self._on_vault_load_in_dashboard(row=r))
+            act_lay.addWidget(ld_btn)
+
+            dl_btn = QtWidgets.QPushButton("Delete")
+            dl_btn.setObjectName("GhostBtnSmall")
+            dl_btn.setEnabled(not self._is_busy)
+            dl_btn.clicked.connect(lambda _c=False, r=row: self._on_vault_delete_profile(row=r))
+            act_lay.addWidget(dl_btn)
+
+            self.vault_collections_table.setCellWidget(row, 4, act_wrap)
+            self.vault_collections_table.setRowHeight(row, 38)
+
+        self.vault_collections_table.setUpdatesEnabled(True)
+        if self._vault_profiles and self.vault_collections_table.currentRow() < 0:
+            self.vault_collections_table.selectRow(0)
+        self._update_vault_selection_buttons()
+
+        stats = vault_stats(vault_dir)
+        unused_cnt = int(stats["unused_count"])
+        unused_bytes = int(stats["unused_bytes"])
+        unused_txt = (
+            f"{unused_cnt} unused ({format_bytes(unused_bytes)})"
+            if unused_bytes > 0
+            else f"{unused_cnt} unused"
+        )
+        self.vault_stats_label.setText(
+            f"Vault Storage: {stats['mod_count']} cached mod(s) · "
+            f"{format_bytes(int(stats['total_bytes']))} · "
+            f"{unused_txt} · "
+            f"{vault_dir}"
+        )
+
+    def _on_copy_pz_config(self) -> None:
+        dest_dir = self._current_dest_dir()
+        active = read_active_game_profile(dest_dir)
+        item_ids: list[str] = []
+        pz_ids: list[str] = []
+        seen_pz: set[str] = set()
+
+        if active:
+            item_ids = [str(i) for i in (active.get("item_ids") or []) if str(i).strip()]
+            for m in active.get("pz_mod_ids") or []:
+                ms = str(m).strip()
+                if ms and ms not in seen_pz:
+                    seen_pz.add(ms)
+                    pz_ids.append(ms)
+
+        if not item_ids:
+            if self._current_result and self._current_result.items:
+                item_ids = [it.item_id for it in self._current_result.items]
+            else:
+                manifest = load_manifest(dest_dir)
+                item_ids = [str(k) for k in manifest.keys() if str(k).isdigit()]
+
+        if not pz_ids and dest_dir.is_dir():
+            for folder in sorted((p for p in dest_dir.iterdir() if p.is_dir()), key=lambda p: p.name.lower()):
+                if folder.name.startswith(".") or folder.name.startswith("_"):
+                    continue
+                for mid in parse_pz_mod_ids(folder):
+                    if mid not in seen_pz:
+                        seen_pz.add(mid)
+                        pz_ids.append(mid)
+
+        if not item_ids and not pz_ids:
+            QtWidgets.QMessageBox.information(
+                self, "No Mods Found", f"No Workshop or Project Zomboid mods found in:\n{dest_dir}"
+            )
+            return
+
+        lines: list[str] = []
+        if active and active.get("title"):
+            lines.append(f"# {active['title']} (App {active.get('app_id') or '108600'})")
+        if item_ids:
+            lines.append(f"WorkshopItems={';'.join(item_ids)}")
+        if pz_ids:
+            lines.append(f"Mods={';'.join(pz_ids)}")
+        QtWidgets.QApplication.clipboard().setText("\n".join(lines))
+        self.footer_status_label.setText(
+            f"Copied PZ config ({len(item_ids)} WorkshopItems, {len(pz_ids)} Mods) to clipboard."
+        )
+
+    def _on_save_pz_preset(self) -> None:
+        dest_dir = self._current_dest_dir()
+        active = read_active_game_profile(dest_dir)
+        title = (
+            str(active.get("title") or "")
+            if active
+            else (self._current_result.title if self._current_result else "WorkshopSync Pack")
+        ) or "WorkshopSync Pack"
+        pz_ids = (
+            list(active.get("pz_mod_ids") or [])
+            if active and active.get("pz_mod_ids")
+            else None
+        )
+        try:
+            out_file = export_pz_modlist_preset(dest_dir, title, pz_mod_ids=pz_ids)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Save PZ Preset Failed", str(exc))
+            return
+        self.footer_status_label.setText(f"Saved Project Zomboid mod preset to {out_file}")
+        QtWidgets.QMessageBox.information(
+            self,
+            "PZ Mod Preset Saved",
+            f"Saved '{title}' to Project Zomboid's mod presets:\n{out_file}\n\n"
+            "Launch Project Zomboid → Mods → Saved Presets to enable it in 1 click!",
+        )
+
+    def _on_pin_manual_mods(self) -> None:
+        if self._is_busy:
+            return
+        dest_dir = self._current_dest_dir()
+        app_id = self._current_result.app_id if self._current_result else ""
+        if not app_id:
+            active = read_active_game_profile(dest_dir)
+            if active:
+                app_id = str(active.get("app_id") or "")
+        dlg = PinManualModsDialog(self, dest_dir, app_id=app_id)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._refresh_vault_page()
+            kept = read_kept_mod_names(dest_dir)
+            self.footer_status_label.setText(
+                f"Saved {len(kept)} pinned manual mod(s) in {dest_dir.name or dest_dir}."
+            )
+
+    def _on_restore_backup(self) -> None:
+        if self._is_busy:
+            return
+        dest_dir = self._current_dest_dir()
+        app_id = self._current_result.app_id if self._current_result else ""
+        if not app_id:
+            active = read_active_game_profile(dest_dir)
+            if active:
+                app_id = str(active.get("app_id") or "")
+        dlg = RestoreBackupDialog(self, self._current_vault_dir(), dest_dir, app_id=app_id)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._refresh_local_statuses()
+            self._refresh_vault_page()
+            self.footer_status_label.setText(
+                f"Restored {len(dlg.restored_paths)} backed-up mod entry(s) to {dest_dir}."
+            )
+
+    def _resolve_target_for_vault_switch(
+        self, app_id: str
+    ) -> tuple[Path, str, tuple[str, ...], str]:
+        dest_dir = self._current_dest_dir()
+        layout_code = self._current_layout_code()
+        _gname, detected_path, preset = detect_game_mod_dir(app_id, self._custom_presets)
+        unwrap = preset.unwrap_subdirs if preset else ()
+        strategy = preset.strategy if preset else ""
+
+        effective_dest = dest_dir
+        effective_layout = layout_code
+        if self.auto_setup_chk.isChecked() and detected_path is not None and preset is not None:
+            cur_norm = os.path.normcase(os.path.normpath(str(dest_dir)))
+            default_norm = os.path.normcase(
+                os.path.normpath(str(Path.home() / "Downloads" / "WorkshopMods"))
+            )
+            other_game_match = False
+            for pid in GAME_PRESETS:
+                if pid == app_id:
+                    continue
+                _gn, p_dir, _pr = detect_game_mod_dir(pid, self._custom_presets)
+                if p_dir is not None and os.path.normcase(os.path.normpath(str(p_dir))) == cur_norm:
+                    other_game_match = True
+                    break
+            if cur_norm == default_norm or other_game_match:
+                effective_dest = detected_path
+                effective_layout = preset.default_layout
+        return effective_dest, effective_layout, unwrap, strategy
+
+    def _on_vault_load_in_dashboard(self, row: int | None = None) -> None:
+        if self._is_busy:
+            return
+        prof = self._selected_vault_profile(row=row)
+        if prof is None:
+            return
+        res = profile_to_collection_result(prof)
+        src_url = str(prof.get("source_url") or res.source_id or "")
+        self.url_edit.setText(src_url)
+        self._loaded_url_key = src_url
+        self._populate_table(res)
+        auto_msg = self._try_auto_configure_game(res.app_id)
+        self._refresh_local_statuses()
+        self._update_suggested_preset_banner()
+        self._set_status_pill("Ready", "done")
+        self.footer_status_label.setText(
+            auto_msg or f"Loaded '{res.title}' ({len(res.items)} mods) from Vault Library."
+        )
+        self._refresh_controls()
+        self._switch_page(0)
+
+    def _on_vault_delete_profile(self, row: int | None = None) -> None:
+        if self._is_busy:
+            return
+        prof = self._selected_vault_profile(row=row)
+        if prof is None:
+            return
+        cid = str(prof.get("collection_id") or "")
+        title = str(prof.get("title") or cid)
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Delete Collection Profile",
+            f"Remove '{title}' from the Collections Library?\n\n"
+            "(Cached mod files stay in the Vault until you click 'Prune Unused Mods'.)",
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        if delete_collection_profile(self._current_vault_dir(), cid):
+            self._refresh_vault_page()
+            self.footer_status_label.setText(f"Removed collection profile '{title}'.")
+
+    def _on_vault_clean_switch(self, row: int | None = None) -> None:
+        if self._is_busy:
+            return
+        prof = self._selected_vault_profile(row=row)
+        if prof is None:
+            return
+        res = profile_to_collection_result(prof)
+        vault_dir = self._current_vault_dir()
+        effective_dest, effective_layout, unwrap, strategy = self._resolve_target_for_vault_switch(
+            res.app_id
+        )
+        source_url = str(prof.get("source_url") or res.source_id or "")
+
+        preview = preview_clean_switch(effective_dest, res.app_id, res.items, vault_dir)
+        backup_untracked = True
+        if preview.get("remove_paths") or preview.get("backup_paths"):
+            dlg = CleanSwitchConfirmDialog(
+                self, res.title, effective_dest, preview, len(res.items)
+            )
+            if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                return
+            backup_untracked = dlg.backup_untracked()
+
+        self._is_busy = True
+        self._set_status_pill("Clean Switching...", "active")
+        self.footer_status_label.setText(f"Switching to '{res.title}' via Mod Vault...")
+        self._refresh_controls()
+
+        def _worker() -> None:
+            try:
+                deploy_res = deploy_collection_from_vault(
+                    vault_dir=vault_dir,
+                    dest_dir=effective_dest,
+                    result=res,
+                    layout=effective_layout,
+                    unwrap_subdirs=unwrap,
+                    strategy=strategy,
+                    clean_switch=True,
+                    backup_untracked=backup_untracked,
+                    progress_cb=self.signals.status_changed.emit,
+                )
+                self.signals.vault_deploy_finished.emit(
+                    {
+                        "result": res,
+                        "deploy": deploy_res,
+                        "dest_dir": effective_dest,
+                        "layout": effective_layout,
+                        "source_url": source_url,
+                    }
+                )
+            except Exception as exc:
+                self.signals.worker_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _on_vault_deploy_finished(self, payload: dict) -> None:
+        res: CollectionResult = payload["result"]
+        deploy_res: VaultDeployResult = payload["deploy"]
+        effective_dest: Path = payload["dest_dir"]
+        effective_layout: str = payload["layout"]
+        source_url: str = str(payload.get("source_url") or "")
+
+        self._loading_settings = True
+        self.dest_edit.setText(str(effective_dest))
+        if effective_layout in CODE_TO_INDEX:
+            self.layout_combo.setCurrentIndex(CODE_TO_INDEX[effective_layout])
+        if res.app_id in self._preset_ids:
+            self.preset_combo.setCurrentIndex(self._preset_ids.index(res.app_id))
+        self._loading_settings = False
+        self._save_settings()
+
+        self.url_edit.setText(source_url)
+        self._loaded_url_key = source_url
+        self._populate_table(res)
+        for did in deploy_res.deployed_ids:
+            self._set_item_status(did, "Installed (Vault)")
+
+        missing_set = set(deploy_res.missing_ids)
+        missing_items = [it for it in res.items if it.item_id in missing_set]
+        if missing_items:
+            self._is_busy = False
+            self.footer_status_label.setText(
+                f"Deployed {len(deploy_res.deployed_ids)} from Vault — downloading {len(missing_items)} missing/outdated mod(s)..."
+            )
+            self._switch_page(0)
+            self._start_download(
+                raw_input=source_url or res.source_id,
+                retry_only=False,
+                explicit_items=missing_items,
+                clean_switch=False,
+            )
+            return
+
+        self._is_busy = False
+        self._refresh_local_statuses()
+        self._refresh_vault_page()
+        self._set_status_pill("Complete", "done")
+        self.footer_status_label.setText(
+            f"Clean Switch complete! Deployed all {len(deploy_res.deployed_ids)} mod(s) from Vault."
+        )
+        self._refresh_controls()
+
+    def _on_import_folder_to_vault(self) -> None:
+        if self._is_busy:
+            return
+        initial_src = self._current_dest_dir()
+        initial_app = self._current_result.app_id if self._current_result else "108600"
+        dlg = ImportToVaultDialog(
+            self, self._custom_presets, initial_source=initial_src, initial_app_id=initial_app
+        )
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        src_dir = Path(dlg.src_edit.text().strip())
+        app_id = dlg.app_edit.text().strip() or "0"
+        if not src_dir.is_dir():
+            QtWidgets.QMessageBox.warning(self, "Invalid Folder", f"Folder not found:\n{src_dir}")
+            return
+
+        vault_dir = self._current_vault_dir()
+        self._is_busy = True
+        self._set_status_pill("Importing...", "active")
+        self.footer_status_label.setText(f"Importing mods from {src_dir} to Vault...")
+        self._refresh_controls()
+
+        def _worker() -> None:
+            try:
+                res = import_existing_mods_to_vault(
+                    vault_dir=vault_dir,
+                    source_dir=src_dir,
+                    app_id=app_id,
+                    progress_cb=self.signals.status_changed.emit,
+                )
+                self.signals.vault_import_finished.emit(res)
+            except Exception as exc:
+                self.signals.worker_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _on_vault_import_finished(self, res: dict) -> None:
+        self._is_busy = False
+        self._set_status_pill("Ready", "done")
+        self._refresh_local_statuses()
+        self._refresh_vault_page()
+        self._refresh_controls()
+        imported = int(res.get("imported") or 0)
+        scanned = int(res.get("scanned") or 0)
+        skipped = int(res.get("skipped") or 0)
+        self.footer_status_label.setText(
+            f"Vault import complete: {imported} imported from {scanned} scanned ({skipped} skipped)."
+        )
+        QtWidgets.QMessageBox.information(
+            self,
+            "Vault Import Complete",
+            f"Scanned folders: {scanned}\nImported to Vault: {imported}\nSkipped (no Workshop ID): {skipped}",
+        )
+
+    def _on_prune_unused_vault(self) -> None:
+        if self._is_busy:
+            return
+        vault_dir = self._current_vault_dir()
+        stats = vault_stats(vault_dir)
+        unused_cnt = int(stats.get("unused_count") or 0)
+        unused_bytes = int(stats.get("unused_bytes") or 0)
+        if unused_cnt == 0:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Vault Clean",
+                "All cached mods in your Vault are referenced by your saved collection profiles.",
+            )
+            return
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Prune Unused Vault Mods",
+            f"Delete {unused_cnt} cached mod(s) ({format_bytes(unused_bytes)}) not used by any saved collection profile?",
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+
+        self._is_busy = True
+        self._set_status_pill("Pruning...", "active")
+        self._refresh_controls()
+
+        def _worker() -> None:
+            try:
+                removed, freed = prune_unused_vault_mods(vault_dir)
+                self.signals.vault_prune_finished.emit(removed, freed)
+            except Exception as exc:
+                self.signals.worker_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(int, int)
+    def _on_vault_prune_finished(self, removed: int, freed: int) -> None:
+        self._is_busy = False
+        self._set_status_pill("Ready", "done")
+        self._refresh_local_statuses()
+        self._refresh_vault_page()
+        self._refresh_controls()
+        self.footer_status_label.setText(
+            f"Pruned {removed} unused Vault mod(s), freeing {format_bytes(freed)}."
+        )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if self._is_busy:

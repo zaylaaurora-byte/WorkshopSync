@@ -1256,6 +1256,48 @@ class SteamCMDRunner:
             return dest_dir / "steamapps" / "workshop" / "content" / effective_app_id / item.item_id
         return dest_dir / item.item_id
 
+    def _deploy_cached_source_to_dest(
+        self,
+        cached_src: Path,
+        dest_dir: Path,
+        target: Path,
+        app_id: str,
+        item: WorkshopItem,
+        layout: str,
+        effective_unwrap: Sequence[str],
+        effective_strategy: str,
+        manifest: dict[str, dict],
+    ) -> list[Path]:
+        if layout == "game_native":
+            installed_paths = _move_game_native_mod(
+                cached_src,
+                dest_dir,
+                target,
+                effective_unwrap,
+                app_id=item.app_id or app_id,
+                item_id=item.item_id,
+                strategy=effective_strategy,
+                copy_only=True,
+            )
+        else:
+            _copy_mod_directory(cached_src, target)
+            installed_paths = [target]
+        rel_paths: list[str] = []
+        for p in installed_paths:
+            try:
+                rel_paths.append(str(p.relative_to(dest_dir)))
+            except ValueError:
+                rel_paths.append(str(p))
+        manifest[item.item_id] = {
+            "title": item.title,
+            "clean_name": clean_mod_title(item.title),
+            "app_id": item.app_id or app_id,
+            "time_updated": item.time_updated,
+            "layout": layout,
+            "paths": rel_paths,
+        }
+        return installed_paths
+
     def download_items(
         self,
         app_id: str,
@@ -1272,11 +1314,21 @@ class SteamCMDRunner:
         all_items_for_collision: Sequence[WorkshopItem] | None = None,
         strategy: str = "",
         local_search_dirs: Sequence[Path] = (),
+        vault_dir: Path | None = None,
     ) -> DownloadSummary:
         """Download all given Workshop items in batches with live telemetry and retries."""
         self.reset_cancel()
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
+        vault_path = Path(vault_dir) if vault_dir else None
+        vault_status_map: dict[str, tuple[str, Path | None]] = {}
+        store_vault_fn = None
+        if vault_path is not None:
+            from mod_vault import check_vault_status, store_mod_in_vault
+
+            store_vault_fn = store_mod_in_vault
+            if skip_existing:
+                vault_status_map = check_vault_status(vault_path, app_id, items)
 
         total = len(items)
         if total == 0:
@@ -1328,6 +1380,36 @@ class SteamCMDRunner:
                 self.on_item_status(item.item_id, "Installed")
                 continue
 
+            if skip_existing and vault_path is not None and not self._cancel_event.is_set():
+                v_status, v_path = vault_status_map.get(item.item_id, ("missing", None))
+                if v_path is not None and (v_status == "cached" or not update_outdated):
+                    try:
+                        self._deploy_cached_source_to_dest(
+                            v_path,
+                            dest_dir,
+                            target,
+                            app_id,
+                            item,
+                            layout,
+                            effective_unwrap,
+                            effective_strategy,
+                            manifest,
+                        )
+                        pre_manifest_dirty = True
+                        reused_count += 1
+                        downloaded_count += 1
+                        session_completed_bytes += _get_dir_size_bytes(v_path)
+                        self.on_log(f"Installed {item.item_id} from Vault ({v_path})")
+                        self.on_item_status(item.item_id, "Installed (Vault)")
+                        self.on_progress(
+                            skipped_count + reused_count,
+                            total,
+                            f"Installed from Vault {skipped_count + reused_count}/{total} — {clean_mod_title(item.title)}",
+                        )
+                        continue
+                    except OSError as exc:
+                        self.on_log(f"Vault deploy failed for {item.item_id} ({exc}), checking fallback...")
+
             if skip_existing and local_search_dirs and not self._cancel_event.is_set():
                 cached_src = find_local_cached_mod(
                     local_search_dirs,
@@ -1338,34 +1420,22 @@ class SteamCMDRunner:
                 )
                 if cached_src is not None:
                     try:
-                        if layout == "game_native":
-                            installed_paths = _move_game_native_mod(
-                                cached_src,
-                                dest_dir,
-                                target,
-                                effective_unwrap,
-                                app_id=item.app_id or app_id,
-                                item_id=item.item_id,
-                                strategy=effective_strategy,
-                                copy_only=True,
-                            )
-                        else:
-                            _copy_mod_directory(cached_src, target)
-                            installed_paths = [target]
-                        rel_paths: list[str] = []
-                        for p in installed_paths:
+                        if store_vault_fn is not None and vault_path is not None:
                             try:
-                                rel_paths.append(str(p.relative_to(dest_dir)))
-                            except ValueError:
-                                rel_paths.append(str(p))
-                        manifest[item.item_id] = {
-                            "title": item.title,
-                            "clean_name": clean_mod_title(item.title),
-                            "app_id": item.app_id or app_id,
-                            "time_updated": item.time_updated,
-                            "layout": layout,
-                            "paths": rel_paths,
-                        }
+                                store_vault_fn(vault_path, item.app_id or app_id, item, cached_src)
+                            except Exception as exc:
+                                self.on_log(f"Vault store skipped for {item.item_id}: {exc}")
+                        self._deploy_cached_source_to_dest(
+                            cached_src,
+                            dest_dir,
+                            target,
+                            app_id,
+                            item,
+                            layout,
+                            effective_unwrap,
+                            effective_strategy,
+                            manifest,
+                        )
                         pre_manifest_dirty = True
                         reused_count += 1
                         downloaded_count += 1
@@ -1751,6 +1821,16 @@ class SteamCMDRunner:
                         item_obj = item_by_id[fid]
                         if direct_steam_mode:
                             if _dir_has_files(final_mod):
+                                if store_vault_fn is not None and vault_path is not None:
+                                    try:
+                                        store_vault_fn(
+                                            vault_path,
+                                            item_obj.app_id or app_id,
+                                            item_obj,
+                                            final_mod,
+                                        )
+                                    except Exception as exc:
+                                        self.on_log(f"Vault store failed for {fid}: {exc}")
                                 if fid not in batch_live_done:
                                     session_completed_bytes += _get_dir_size_bytes(final_mod)
                                 downloaded_count += 1
@@ -1778,6 +1858,16 @@ class SteamCMDRunner:
                         else:
                             if _dir_has_files(staged_mod):
                                 try:
+                                    if store_vault_fn is not None and vault_path is not None:
+                                        try:
+                                            store_vault_fn(
+                                                vault_path,
+                                                item_obj.app_id or app_id,
+                                                item_obj,
+                                                staged_mod,
+                                            )
+                                        except Exception as exc:
+                                            self.on_log(f"Vault store failed for {fid}: {exc}")
                                     if fid not in batch_live_done:
                                         session_completed_bytes += _get_dir_size_bytes(staged_mod)
                                     if layout == "game_native":

@@ -1,5 +1,6 @@
 # Runtime & user state
 steamcmd/
+vault/
 settings.json
 custom_packs.json
 .offscript_manifest.json

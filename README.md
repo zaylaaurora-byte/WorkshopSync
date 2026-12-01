@@ -7,7 +7,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/zaylaaurorq)
 
-> **Download entire Steam Workshop collections in one click—automatically configured for Project Zomboid (B41/B42) and any installed Steam game, with zero-redownload local reuse, live download telemetry, and multiplayer modpack sync.**
+> **Download entire Steam Workshop collections in one click—automatically configured for Project Zomboid (B41/B42) and any installed Steam game, with an organized Smart Mod Vault, 1-click Clean Switch game profiles, live download telemetry, and multiplayer modpack sync.**
 
 ![WorkshopSync Dashboard](docs/screenshot.png)
 
@@ -21,16 +21,20 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 
 1. **Paste, drag & drop, or pick from `Packs ▾`** any Steam Workshop collection link, single mod link, `WSYNC1:...` Discord share code, or `.syncpack` file.
 2. **Universal Steam Game Auto-Discovery & Auto-Setup:** Scans your Steam `libraryfolders.vdf` & `appmanifest_*.acf` files across every drive, detects the game's real mods folder, and switches to **Game-Ready (Auto)** automatically.
-3. **Zero-Redownload Local Reuse:** If you already downloaded mods to another folder (like `Downloads\WorkshopMods`) or subscribed via Steam, WorkshopSync detects and unwraps those local copies into your game's mods folder in seconds—no re-downloading required.
-4. **Game-Ready Unwrapping & Installers:**
-   - **Project Zomboid (B41 & B42):** Detects `mod.info`, `common/mod.info`, and `42/mod.info` roots (including multi-mod Workshop items) and places every mod folder directly at depth 1 in `Zomboid\mods\`.
-   - **Paradox Interactive (Stellaris, HOI4, CK3, EU4, Victoria 3):** Automatically generates `<id>.mod` descriptors with `path="mod/<id>"` so the Paradox Launcher sees them immediately.
+3. **Smart Mod Vault & Zero-Redownload Local Reuse:** Every mod downloaded via SteamCMD (or imported from existing folders) is cached once in your organized **Mod Vault** (`vault/mods/<app_id>/<item_id>/`). Switching packs or reinstalling missing mods deploys directly from the Vault using fast NTFS hardlinks (or cross-volume copy) with **`In Vault (Instant)`** status—zero re-downloading required.
+4. **Clean Switch Game Profiles (`Vault & Profiles` Page):** Playing multiple servers or modpacks for the same game? Enable **Clean Switch** to cleanly swap your game's mods folder to a different collection in seconds—automatically removing old tracked mods (still safely cached in the Vault), backing up untracked manual mods (with 1-click **Restore Backup**), and preserving your **Pinned Manual Mods** (`.workshopsync_keep.json`).
+5. **Game-Ready Unwrapping & Installers:**
+   - **Project Zomboid (B41 & B42):** Detects `mod.info`, `common/mod.info`, and `42/mod.info` roots (including multi-mod Workshop items), places every mod folder directly at depth 1 in `Zomboid\mods\`, and lets you **Copy PZ Mods Config** (`WorkshopItems=...` / `Mods=...`) or **Save PZ Mod Preset** (`Lua/saved_modlists.txt`) in 1 click.
+   - **Paradox Interactive (Stellaris, HOI4, CK3, EU4, Victoria 3):** Automatically generates `<id>.mod` descriptors with `path="mod/<id>"` so the Paradox Launcher sees them immediately (and cleans them cleanly on Clean Switch).
    - **RimWorld, Cities: Skylines, Garry's Mod, Arma 3, L4D2, tModLoader & Any Steam Game:** Smartly unwraps inner `mods/`, `Mods/`, `addons/`, `.vpk`/`.tmod`/`.gma` packages, or cleans folder names.
-5. **Fix / Install Existing Folder (`Fix / Install Folder`):** Already have a folder full of numeric Workshop downloads that aren't showing up in-game? Click **Fix / Install Folder** to unwrap and install them all into your game's mods folder in one click.
+6. **Fix / Install Existing Folder (`Fix / Install Folder`):** Already have a folder full of numeric Workshop downloads that aren't showing up in-game? Click **Fix / Install Folder** to unwrap and install them all into your game's mods folder in one click, or **Import Folder to Vault** to index them into your reusable Vault library.
 
 ---
 
 ## Key Features
+
+- **Smart Mod Vault & Organized Collections Library (`📦 Vault & Profiles`):** Tracks every fetched/downloaded collection in `vault/collections.json`, displays the active game profile (`.workshopsync_active.json`), supports 1-click **Clean Switch & Install** (deploys cached mods instantly, then downloads only missing/outdated items), **Import Folder to Vault**, **Prune Unused Mods**, and configurable Vault storage location in **Settings**.
+- **Clean Switch Safety & Pinning (`CleanSwitchConfirmDialog`):** Previews old mods to remove, untracked manual mods to back up, instant Vault installs, and mods needing SteamCMD download before touching your game folder. Pin custom/local mods to `.workshopsync_keep.json` so Clean Switch never moves them, or restore any backup via **Restore Backup**.
 
 - **Autonomous SteamCMD Engine:** Automatically downloads, initializes, and updates Valve's official `steamcmd.exe` under `%LOCALAPPDATA%\WorkshopSync` (or local `steamcmd/` when run from source).
 - **Custom Modpack Builder (`+ Add Mods` & `Customize & Share`):** Start from any Steam Workshop collection (or from scratch), add individual mods/collections/share-codes with automatic deduplication, reorder mods (**Move Up / Move Down**) or **Remove from Pack** via right-click, rename/add host notes, and save custom packs locally under **`Packs ▾`**.
