@@ -46,6 +46,7 @@ from modpacks import (  # noqa: E402
 from updater import (  # noqa: E402
     APP_VERSION,
     UpdateInfo,
+    _pick_release_asset,
     check_for_update,
     create_windows_updater_script,
     download_update_asset,
@@ -67,9 +68,11 @@ from steamcmd_runner import (  # noqa: E402
     compute_item_destinations,
     compute_sync_code,
     delete_installed_mod,
+    heal_failed_item_state,
     install_existing_folder_to_game,
     load_manifest,
     parse_steamcmd_line,
+    prepare_steamcmd_worker_dir,
     prune_empty_dirs,
     sanitize_folder_name,
     save_manifest,
@@ -94,6 +97,7 @@ from mod_vault import (  # noqa: E402
     read_kept_mod_names,
     register_collection_profile,
     restore_backup,
+    scan_installed_game_mods,
     set_kept_mod_names,
     store_mod_in_vault,
     vault_stats,
@@ -789,12 +793,151 @@ class TestModVaultAndCleanSwitch(unittest.TestCase):
             self.assertTrue((game_mods / "MoodleFramework" / "42" / "mod.info").is_file())
             self.assertIn("3396446795", load_manifest(game_mods))
 
+    def test_scan_installed_mods_and_extra_keep_clean_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            game_mods = root / "Zomboid" / "mods"
+            (game_mods / "ModOne" / "42").mkdir(parents=True)
+            (game_mods / "ModOne" / "42" / "mod.info").write_text(
+                "name=Friendly Mod One\nid=ModOneId\n", encoding="utf-8"
+            )
+            (game_mods / "OldPackMod").mkdir(parents=True)
+            (game_mods / "OldPackMod" / "mod.info").write_text(
+                "name=Old Tracked Mod\nid=OldPackId\n", encoding="utf-8"
+            )
+            save_manifest(
+                game_mods,
+                {
+                    "101": {"title": "Friendly Mod One", "app_id": "108600", "time_updated": 1, "paths": ["ModOne"]},
+                    "202": {"title": "Old Tracked Mod", "app_id": "108600", "time_updated": 1, "paths": ["OldPackMod"]},
+                },
+            )
+            scanned = scan_installed_game_mods(game_mods, "108600")
+            self.assertEqual(len(scanned), 2)
+            by_folder = {r["folder_name"]: r for r in scanned}
+            self.assertEqual(by_folder["ModOne"]["display_name"], "Friendly Mod One")
+            self.assertEqual(by_folder["ModOne"]["workshop_id"], "101")
+            self.assertTrue(by_folder["ModOne"]["is_tracked"])
+
+            res = clean_game_mods_folder(
+                game_mods,
+                "108600",
+                vault_dir,
+                backup_untracked=True,
+                extra_keep_names=["ModOne"],
+            )
+            self.assertTrue((game_mods / "ModOne").is_dir())
+            self.assertFalse((game_mods / "OldPackMod").exists())
+            self.assertIn("ModOne", res.kept_names)
+
+    def test_parallel_workers_auth_guard_and_smart_auto_heal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary_cmd = root / "steamcmd"
+            primary_cmd.mkdir(parents=True)
+            (primary_cmd / "steamcmd.exe").write_bytes(b"MZ" + b"\x00" * 64)
+            (primary_cmd / "steamclient.dll").write_bytes(b"DLL")
+            (primary_cmd / "package").mkdir()
+            (primary_cmd / "package" / "cfg.txt").write_text("ok", encoding="utf-8")
+
+            worker_dir = prepare_steamcmd_worker_dir(primary_cmd, 1)
+            self.assertTrue((worker_dir / "steamcmd.exe").is_file())
+            self.assertTrue((worker_dir / "package" / "cfg.txt").is_file())
+
+            # Test heal_failed_item_state removes partial folder + corrupt caches
+            stg = root / "staging"
+            part = stg / "steamapps" / "workshop" / "downloads" / "108600" / "999"
+            part.mkdir(parents=True)
+            (part / "chunk.tmp").write_bytes(b"partial")
+            (primary_cmd / "appcache").mkdir()
+            (primary_cmd / "appcache" / "bad.vdf").write_text("bad", encoding="utf-8")
+            repairs = heal_failed_item_state(stg, primary_cmd, "108600", "999", "Timeout")
+            self.assertFalse(part.exists())
+            self.assertFalse((primary_cmd / "appcache").exists())
+            self.assertGreaterEqual(len(repairs), 2)
+
+            # Test parallel_workers=2 with 1st attempt failing item 222, then Auto-Heal rescuing it!
+            dest = root / "dest"
+            vault = root / "vault"
+            items = [
+                WorkshopItem("111", "Fast Mod A", "108600", 500, time_updated=10),
+                WorkshopItem("222", "Flaky Mod B", "108600", 300, time_updated=20),
+            ]
+            attempts_for_222 = {"count": 0}
+            tels: list[object] = []
+
+            def _fake_run_process(runner_self, cmd, line_cb=None, tail_console_log=False, poll_cb=None):
+                script_file = Path(cmd[cmd.index("+runscript") + 1])
+                script_txt = script_file.read_text(encoding="utf-8")
+                import re as _re
+                m_dir = _re.search(r'force_install_dir\s+"?([^"\r\n]+)"?', script_txt)
+                stg_path = Path(m_dir.group(1).strip())
+                for fid in _re.findall(r"workshop_download_item\s+\d+\s+(\d+)", script_txt):
+                    if fid == "222" and attempts_for_222["count"] == 0:
+                        attempts_for_222["count"] += 1
+                        if line_cb:
+                            line_cb("ERROR! Timeout downloading item 222")
+                        continue
+                    mod_dir = stg_path / "steamapps" / "workshop" / "content" / "108600" / fid / "mods" / f"Mod_{fid}"
+                    mod_dir.mkdir(parents=True, exist_ok=True)
+                    (mod_dir / "mod.info").write_text(f"id=Mod_{fid}\n", encoding="utf-8")
+                    if line_cb:
+                        line_cb(f"Success. Downloaded item {fid}")
+                return 0
+
+            runner = SteamCMDRunner(
+                steamcmd_dir=primary_cmd,
+                on_telemetry=tels.append,
+            )
+            with (
+                mock.patch.object(SteamCMDRunner, "_is_bootstrapped", return_value=True),
+                mock.patch.object(SteamCMDRunner, "_run_process", autospec=True, side_effect=_fake_run_process),
+                mock.patch("steamcmd_runner.time.sleep", return_value=None),
+            ):
+                summary = runner.download_items(
+                    app_id="108600",
+                    items=items,
+                    dest_dir=dest,
+                    layout="game_native",
+                    batch_size=1,
+                    max_retries=1,
+                    parallel_workers=2,
+                    vault_dir=vault,
+                )
+            self.assertEqual(summary.failed_ids, [])
+            self.assertEqual(summary.auto_healed, 1)
+            self.assertEqual(summary.downloaded, 2)
+            self.assertTrue((dest / "Mod_111" / "mod.info").is_file())
+            self.assertTrue((dest / "Mod_222" / "mod.info").is_file())
+            self.assertTrue(any(getattr(t, "active_workers", 1) >= 2 for t in tels))
+
+            # Verify non-anonymous Steam login clamps parallel_workers cleanly to 1
+            logs: list[str] = []
+            auth_runner = SteamCMDRunner(steamcmd_dir=primary_cmd, on_log=logs.append)
+            with (
+                mock.patch.object(SteamCMDRunner, "_is_bootstrapped", return_value=True),
+                mock.patch.object(SteamCMDRunner, "_run_process", autospec=True, side_effect=_fake_run_process),
+                mock.patch.object(auth_runner, "_run_parallel_workers", side_effect=AssertionError("Should clamp to 1!")),
+            ):
+                auth_sum = auth_runner.download_items(
+                    app_id="108600",
+                    items=[WorkshopItem("333", "Auth Mod", "108600", 100, time_updated=30)],
+                    dest_dir=root / "auth_dest",
+                    layout="game_native",
+                    username="my_steam_user",
+                    password="pw",
+                    parallel_workers=3,
+                )
+            self.assertEqual(auth_sum.failed_ids, [])
+            self.assertTrue(any("Using 1 SteamCMD worker" in ln for ln in logs))
+
 
 class TestGuiSmoke(unittest.TestCase):
     def test_pyside_dashboard_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        self.assertEqual(APP_VERSION, "1.3.0")
+        self.assertEqual(APP_VERSION, "2.0.0")
 
         with tempfile.TemporaryDirectory() as tmp_env:
             env_root = Path(tmp_env)
@@ -822,9 +965,13 @@ class TestGuiSmoke(unittest.TestCase):
                     self.assertGreaterEqual(win.preset_combo.count(), 15)
                     self.assertEqual(win.mods_table.columnCount(), 7)
                     self.assertEqual(win.packs_btn.text(), "Packs ▾")
+                    self.assertEqual(win.tools_btn.text(), "Tools ▾")
+                    self.assertEqual(win.select_menu_btn.text(), "Select ▾")
+                    self.assertEqual(win.parallel_spin.value(), 2)
+                    self.assertEqual(win.parallel_pill_btn.text(), "2x Parallel")
+                    self.assertTrue(win.wizard_chk.isChecked())
                     self.assertEqual(win.add_mods_btn.text(), "+ Add Mods")
                     self.assertEqual(win.customize_share_btn.text(), "Customize && Share")
-                    self.assertEqual(win.fix_folder_btn.text(), "Fix / Install Folder")
 
                     # v1.3.0 Vault & Clean Switch widgets
                     self.assertEqual(win.nav_vault_btn.toolTip(), "Vault & Profiles")
@@ -956,7 +1103,24 @@ class TestGuiSmoke(unittest.TestCase):
                     self.assertIn("Project Zomboid", fix_dlg.game_combo.currentText())
                     fix_dlg.close()
 
-                    self.assertEqual(win.version_btn.text(), "v1.3.0")
+                    (tmp_mods / "OldSampleMod").mkdir(parents=True, exist_ok=True)
+                    (tmp_mods / "OldSampleMod" / "mod.info").write_text("name=Old Sample\n", encoding="utf-8")
+                    wiz = gui_app.InstallWizardDialog(
+                        win,
+                        sample_res,
+                        tmp_mods,
+                        local_status_map={},
+                        vault_status_map={"3396446795": ("cached", tmp_vault)},
+                        clean_switch_default=True,
+                        parallel_workers=2,
+                    )
+                    self.assertEqual(wiz.old_mods_table.rowCount(), 1)
+                    self.assertEqual(wiz.new_mods_table.rowCount(), 2)
+                    wiz._go_step(2)
+                    self.assertEqual(wiz.sum_speed_lbl.text(), "2x Parallel")
+                    wiz.close()
+
+                    self.assertEqual(win.version_btn.text(), "v2.0.0")
                     self.assertEqual(win.version_btn.text(), f"v{APP_VERSION}")
                     self.assertTrue(win.update_pill_btn.isHidden())
                     self.assertEqual(win.check_update_btn.text(), "Check for Updates")
@@ -1029,6 +1193,14 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(info.latest_version, "2.0.0")
         self.assertEqual(info.asset_name, "WorkshopSync.exe")
         self.assertEqual(info.asset_size, 1234)
+
+        picked = _pick_release_asset(
+            [
+                {"name": "WorkshopSync-Setup.exe", "browser_download_url": "https://example.com/Setup.exe", "size": 9000},
+                {"name": "WorkshopSync.exe", "browser_download_url": "https://example.com/WorkshopSync.exe", "size": 1234},
+            ]
+        )
+        self.assertEqual(picked[0], "WorkshopSync.exe")
 
         same_raw = json.dumps({**release_json, "tag_name": "v1.2.0"}).encode("utf-8")
         with mock.patch("updater.urllib.request.urlopen", return_value=_FakeHTTPResp(same_raw)):

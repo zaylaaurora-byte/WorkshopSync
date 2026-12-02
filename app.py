@@ -33,6 +33,7 @@ from mod_vault import (
     read_kept_mod_names,
     register_collection_profile,
     restore_backup,
+    scan_installed_game_mods,
     set_kept_mod_names,
     vault_stats,
     write_active_game_profile,
@@ -1435,6 +1436,555 @@ class CleanSwitchConfirmDialog(QtWidgets.QDialog):
         return bool(self.backup_chk.isChecked())
 
 
+class InstallWizardDialog(QtWidgets.QDialog):
+    """3-step interactive Install Wizard: Keep/Delete Old -> Pick Collection Mods -> Auto-Install."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        result: CollectionResult,
+        dest_dir: Path,
+        local_status_map: dict[str, tuple[str, list[Path]]],
+        vault_status_map: dict[str, tuple[str, Path | None]],
+        clean_switch_default: bool = True,
+        parallel_workers: int = 2,
+    ) -> None:
+        super().__init__(parent)
+        self.result = result
+        self.dest_dir = Path(dest_dir)
+        self.local_status_map = local_status_map
+        self.vault_status_map = vault_status_map
+        self.parallel_workers = max(1, min(4, int(parallel_workers)))
+        self.existing_mods = scan_installed_game_mods(self.dest_dir, result.app_id)
+        self.incoming_ids = {str(it.item_id) for it in result.items}
+
+        self.selected_items: list[WorkshopItem] = list(result.items)
+        self.do_clean_switch: bool = clean_switch_default
+        self.keep_folder_names: list[str] = []
+        self.pinned_folder_names: list[str] = []
+        self.backup_untracked: bool = True
+        self.auto_install_after: bool = True
+        self.save_pz_preset: bool = result.app_id == "108600"
+
+        self.setWindowTitle(f"Install Wizard — {result.title}")
+        self.resize(840, 580)
+        self.setMinimumSize(700, 480)
+        self.setStyleSheet(parent.styleSheet())
+        _apply_dark_titlebar(self)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        hdr_row = QtWidgets.QHBoxLayout()
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
+        cap = QtWidgets.QLabel("INTERACTIVE COLLECTION INSTALL WIZARD")
+        cap.setObjectName("CardCaption")
+        title_col.addWidget(cap)
+        hdr_lbl = QtWidgets.QLabel(f"{result.title}  ·  {self.dest_dir}")
+        hdr_lbl.setStyleSheet(
+            "font-size: 13px; font-weight: 700; color: #f8fafc; background: transparent;"
+        )
+        title_col.addWidget(hdr_lbl)
+        hdr_row.addLayout(title_col, stretch=1)
+        root.addLayout(hdr_row)
+
+        # Step indicator bar
+        step_bar = QtWidgets.QHBoxLayout()
+        step_bar.setSpacing(8)
+        self.step_btns: list[QtWidgets.QPushButton] = []
+        for idx, label in enumerate(
+            ("1. Keep / Exclude Old Mods", "2. Pick Collection Mods", "3. Confirm && Auto-Install")
+        ):
+            btn = QtWidgets.QPushButton(label)
+            btn.setObjectName("SegmentBtn")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, s=idx: self._go_step(s))
+            step_bar.addWidget(btn)
+            self.step_btns.append(btn)
+        step_bar.addStretch(1)
+        root.addLayout(step_bar)
+
+        self.stack = QtWidgets.QStackedWidget()
+        self.stack.addWidget(self._build_step1_old_mods())
+        self.stack.addWidget(self._build_step2_new_mods())
+        self.stack.addWidget(self._build_step3_summary())
+        root.addWidget(self.stack, stretch=1)
+
+        # Footer navigation
+        nav = QtWidgets.QHBoxLayout()
+        nav.setSpacing(8)
+        self.step_hint_lbl = QtWidgets.QLabel("")
+        self.step_hint_lbl.setObjectName("MetricSub")
+        nav.addWidget(self.step_hint_lbl, stretch=1)
+
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        nav.addWidget(cancel_btn)
+
+        self.back_btn = QtWidgets.QPushButton("← Back")
+        self.back_btn.setObjectName("SecondaryBtn")
+        self.back_btn.clicked.connect(lambda: self._go_step(self.stack.currentIndex() - 1))
+        nav.addWidget(self.back_btn)
+
+        self.next_btn = QtWidgets.QPushButton("Next →")
+        self.next_btn.setObjectName("PrimaryBtn")
+        self.next_btn.clicked.connect(lambda: self._go_step(self.stack.currentIndex() + 1))
+        nav.addWidget(self.next_btn)
+
+        self.launch_btn = QtWidgets.QPushButton("Start Auto-Install")
+        self.launch_btn.setObjectName("PrimaryBtn")
+        self.launch_btn.clicked.connect(self._on_launch_clicked)
+        nav.addWidget(self.launch_btn)
+        root.addLayout(nav)
+
+        start_step = 0 if self.existing_mods else 1
+        self._go_step(start_step)
+
+    def _build_step1_old_mods(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(8)
+
+        desc = QtWidgets.QLabel(
+            "Choose which existing mods in your game folder to Keep or Remove before installing the new pack. "
+            "Check 'Always Keep' for personal mods you never want Clean Switch to touch."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #cbd5e1; font-size: 12px; background: transparent;")
+        lay.addWidget(desc)
+
+        tools = QtWidgets.QHBoxLayout()
+        tools.setSpacing(6)
+        self.old_search_edit = QtWidgets.QLineEdit()
+        self.old_search_edit.setObjectName("SearchInput")
+        self.old_search_edit.setPlaceholderText("Search existing mods to keep or delete...")
+        self.old_search_edit.textChanged.connect(self._filter_old_table)
+        tools.addWidget(self.old_search_edit, stretch=1)
+
+        btn_keep_all = QtWidgets.QPushButton("Keep All")
+        btn_keep_all.setObjectName("GhostBtnSmall")
+        btn_keep_all.clicked.connect(lambda: self._bulk_old_keep("all"))
+        tools.addWidget(btn_keep_all)
+
+        btn_del_old = QtWidgets.QPushButton("Delete All Old")
+        btn_del_old.setObjectName("GhostBtnSmall")
+        btn_del_old.clicked.connect(lambda: self._bulk_old_keep("none"))
+        tools.addWidget(btn_del_old)
+
+        btn_pins = QtWidgets.QPushButton("Keep Pinned Only")
+        btn_pins.setObjectName("GhostBtnSmall")
+        btn_pins.clicked.connect(lambda: self._bulk_old_keep("pinned"))
+        tools.addWidget(btn_pins)
+        lay.addLayout(tools)
+
+        self.old_mods_table = QtWidgets.QTableWidget(len(self.existing_mods), 5)
+        self.old_mods_table.setObjectName("ModsTable")
+        self.old_mods_table.setHorizontalHeaderLabels(
+            ["Keep", "Installed Mod / Folder", "Size", "Origin", "Always Keep"]
+        )
+        self.old_mods_table.verticalHeader().setVisible(False)
+        self.old_mods_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.old_mods_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.old_mods_table.setShowGrid(False)
+        hdr = self.old_mods_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        self.old_mods_table.setColumnWidth(0, 56)
+        self.old_mods_table.setColumnWidth(2, 85)
+        self.old_mods_table.setColumnWidth(3, 145)
+        self.old_mods_table.setColumnWidth(4, 100)
+
+        for r, entry in enumerate(self.existing_mods):
+            fname = str(entry["folder_name"])
+            dname = str(entry["display_name"])
+            iid = str(entry.get("workshop_id") or "")
+            is_pinned = bool(entry.get("is_pinned"))
+            is_tracked = bool(entry.get("is_tracked"))
+            in_new = bool(iid and iid in self.incoming_ids)
+            default_keep = is_pinned or in_new
+
+            c0 = QtWidgets.QTableWidgetItem()
+            c0.setFlags(
+                QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsEnabled
+                | QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            c0.setCheckState(
+                QtCore.Qt.CheckState.Checked if default_keep else QtCore.Qt.CheckState.Unchecked
+            )
+            c0.setData(QtCore.Qt.ItemDataRole.UserRole, fname)
+
+            label_text = dname if dname == fname else f"{dname} ({fname})"
+            c1 = QtWidgets.QTableWidgetItem(label_text)
+            c2 = QtWidgets.QTableWidgetItem(format_bytes(int(entry.get("size_bytes") or 0)))
+            c2.setTextAlignment(
+                QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+            )
+
+            tags = []
+            if is_pinned:
+                tags.append("Pinned")
+            if in_new:
+                tags.append("In New Pack")
+            elif is_tracked:
+                tags.append("Previous Pack")
+            else:
+                tags.append("Manual")
+            c3 = QtWidgets.QTableWidgetItem(" · ".join(tags))
+            c3.setForeground(
+                QtGui.QColor("#34d399" if default_keep else "#fbbf24")
+            )
+
+            c4 = QtWidgets.QTableWidgetItem()
+            c4.setFlags(
+                QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsEnabled
+                | QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            c4.setCheckState(
+                QtCore.Qt.CheckState.Checked if is_pinned else QtCore.Qt.CheckState.Unchecked
+            )
+
+            self.old_mods_table.setItem(r, 0, c0)
+            self.old_mods_table.setItem(r, 1, c1)
+            self.old_mods_table.setItem(r, 2, c2)
+            self.old_mods_table.setItem(r, 3, c3)
+            self.old_mods_table.setItem(r, 4, c4)
+
+        self.old_mods_table.itemChanged.connect(self._on_old_item_changed)
+        lay.addWidget(self.old_mods_table, stretch=1)
+
+        if not self.existing_mods:
+            empty_lbl = QtWidgets.QLabel(
+                "Target game mods folder is currently empty — nothing to delete or exclude."
+            )
+            empty_lbl.setObjectName("InfoBadge")
+            lay.addWidget(empty_lbl)
+
+        self.clean_switch_chk = QtWidgets.QCheckBox(
+            "Clean unselected old mods before installing new pack (Clean Switch)"
+        )
+        self.clean_switch_chk.setObjectName("DarkCheck")
+        self.clean_switch_chk.setChecked(self.do_clean_switch and bool(self.existing_mods))
+        lay.addWidget(self.clean_switch_chk)
+
+        self.backup_chk = QtWidgets.QCheckBox(
+            "Auto-backup removed untracked manual mods to Vault (1-click Undo)"
+        )
+        self.backup_chk.setObjectName("DarkCheck")
+        self.backup_chk.setChecked(True)
+        lay.addWidget(self.backup_chk)
+        return page
+
+    def _build_step2_new_mods(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(8)
+
+        desc = QtWidgets.QLabel(
+            "Search and pick which mods from this collection to install (already-cached Vault mods install instantly without SteamCMD):"
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #cbd5e1; font-size: 12px; background: transparent;")
+        lay.addWidget(desc)
+
+        tools = QtWidgets.QHBoxLayout()
+        tools.setSpacing(6)
+        self.new_search_edit = QtWidgets.QLineEdit()
+        self.new_search_edit.setObjectName("SearchInput")
+        self.new_search_edit.setPlaceholderText("Search collection mods to include or exclude...")
+        self.new_search_edit.textChanged.connect(self._filter_new_table)
+        tools.addWidget(self.new_search_edit, stretch=1)
+
+        btn_inc_all = QtWidgets.QPushButton("Include All")
+        btn_inc_all.setObjectName("GhostBtnSmall")
+        btn_inc_all.clicked.connect(lambda: self._bulk_new_include("all"))
+        tools.addWidget(btn_inc_all)
+
+        btn_inc_need = QtWidgets.QPushButton("Only Missing / Updates")
+        btn_inc_need.setObjectName("GhostBtnSmall")
+        btn_inc_need.clicked.connect(lambda: self._bulk_new_include("missing"))
+        tools.addWidget(btn_inc_need)
+
+        btn_exc_all = QtWidgets.QPushButton("Exclude All")
+        btn_exc_all.setObjectName("GhostBtnSmall")
+        btn_exc_all.clicked.connect(lambda: self._bulk_new_include("none"))
+        tools.addWidget(btn_exc_all)
+        lay.addLayout(tools)
+
+        self.new_mods_table = QtWidgets.QTableWidget(len(self.result.items), 5)
+        self.new_mods_table.setObjectName("ModsTable")
+        self.new_mods_table.setHorizontalHeaderLabels(
+            ["Install", "Mod Name", "Workshop ID", "Size", "Status"]
+        )
+        self.new_mods_table.verticalHeader().setVisible(False)
+        self.new_mods_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.new_mods_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.new_mods_table.setShowGrid(False)
+        hdr = self.new_mods_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        self.new_mods_table.setColumnWidth(0, 62)
+        self.new_mods_table.setColumnWidth(2, 106)
+        self.new_mods_table.setColumnWidth(3, 85)
+        self.new_mods_table.setColumnWidth(4, 150)
+
+        for r, item in enumerate(self.result.items):
+            c0 = QtWidgets.QTableWidgetItem()
+            c0.setFlags(
+                QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsEnabled
+                | QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            c0.setCheckState(QtCore.Qt.CheckState.Checked)
+            c0.setData(QtCore.Qt.ItemDataRole.UserRole, item.item_id)
+
+            name_lbl = clean_mod_title(item.title) or item.title
+            if item.is_dependency:
+                name_lbl = f"{name_lbl} [Dep]"
+            c1 = QtWidgets.QTableWidgetItem(name_lbl)
+            c2 = QtWidgets.QTableWidgetItem(item.item_id)
+            c3 = QtWidgets.QTableWidgetItem(format_bytes(item.file_size))
+            c3.setTextAlignment(
+                QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+            )
+
+            loc_st, _ = self.local_status_map.get(item.item_id, ("missing", []))
+            v_st, _ = self.vault_status_map.get(item.item_id, ("missing", None))
+            if loc_st == "installed":
+                st_txt, st_col = "Installed", "#34d399"
+            elif loc_st == "update_available":
+                st_txt, st_col = "Update Available", "#fbbf24"
+            elif v_st == "cached":
+                st_txt, st_col = "In Vault (Instant)", "#2dd4bf"
+            else:
+                st_txt, st_col = "Download", "#38bdf8"
+
+            c4 = QtWidgets.QTableWidgetItem(st_txt)
+            c4.setForeground(QtGui.QColor(st_col))
+
+            self.new_mods_table.setItem(r, 0, c0)
+            self.new_mods_table.setItem(r, 1, c1)
+            self.new_mods_table.setItem(r, 2, c2)
+            self.new_mods_table.setItem(r, 3, c3)
+            self.new_mods_table.setItem(r, 4, c4)
+
+        lay.addWidget(self.new_mods_table, stretch=1)
+
+        self.auto_install_chk = QtWidgets.QCheckBox(
+            "Auto-install & unwrap mods directly into the game folder right after downloading"
+        )
+        self.auto_install_chk.setObjectName("DarkCheck")
+        self.auto_install_chk.setChecked(True)
+        lay.addWidget(self.auto_install_chk)
+
+        self.save_pz_chk = QtWidgets.QCheckBox(
+            "Auto-save Project Zomboid in-game mod preset (saved_modlists.txt)"
+        )
+        self.save_pz_chk.setObjectName("DarkCheck")
+        self.save_pz_chk.setChecked(self.result.app_id == "108600")
+        self.save_pz_chk.setVisible(self.result.app_id == "108600")
+        lay.addWidget(self.save_pz_chk)
+        return page
+
+    def _build_step3_summary(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(12)
+
+        stats_row = QtWidgets.QHBoxLayout()
+        stats_row.setSpacing(10)
+
+        def _card(caption: str, color: str) -> QtWidgets.QLabel:
+            card = QtWidgets.QFrame()
+            card.setObjectName("BentoCard")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(12, 12, 12, 12)
+            cl.setSpacing(4)
+            c_lbl = QtWidgets.QLabel(caption)
+            c_lbl.setObjectName("CardCaption")
+            v_lbl = QtWidgets.QLabel("0")
+            v_lbl.setStyleSheet(
+                f"font-size: 22px; font-weight: 700; color: {color}; background: transparent;"
+            )
+            cl.addWidget(c_lbl)
+            cl.addWidget(v_lbl)
+            stats_row.addWidget(card, stretch=1)
+            return v_lbl
+
+        self.sum_keep_lbl = _card("KEEPING OLD", "#34d399")
+        self.sum_remove_lbl = _card("REMOVING OLD", "#fb7185")
+        self.sum_vault_lbl = _card("INSTANT (VAULT)", "#2dd4bf")
+        self.sum_dl_lbl = _card("TO DOWNLOAD", "#38bdf8")
+        self.sum_speed_lbl = _card("STEAMCMD ENGINE", "#a78bfa")
+        lay.addLayout(stats_row)
+
+        self.summary_detail_box = QtWidgets.QPlainTextEdit()
+        self.summary_detail_box.setObjectName("LogConsole")
+        self.summary_detail_box.setReadOnly(True)
+        lay.addWidget(self.summary_detail_box, stretch=1)
+        return page
+
+    def _on_old_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
+        if item.column() == 4 and item.checkState() == QtCore.Qt.CheckState.Checked:
+            keep_cell = self.old_mods_table.item(item.row(), 0)
+            if keep_cell is not None:
+                keep_cell.setCheckState(QtCore.Qt.CheckState.Checked)
+
+    def _filter_old_table(self, query: str) -> None:
+        q = query.strip().lower()
+        for r in range(self.old_mods_table.rowCount()):
+            txt = (self.old_mods_table.item(r, 1).text() if self.old_mods_table.item(r, 1) else "").lower()
+            tag = (self.old_mods_table.item(r, 3).text() if self.old_mods_table.item(r, 3) else "").lower()
+            self.old_mods_table.setRowHidden(r, bool(q and q not in txt and q not in tag))
+
+    def _filter_new_table(self, query: str) -> None:
+        q = query.strip().lower()
+        for r in range(self.new_mods_table.rowCount()):
+            name = (self.new_mods_table.item(r, 1).text() if self.new_mods_table.item(r, 1) else "").lower()
+            wid = (self.new_mods_table.item(r, 2).text() if self.new_mods_table.item(r, 2) else "").lower()
+            self.new_mods_table.setRowHidden(r, bool(q and q not in name and q not in wid))
+
+    def _bulk_old_keep(self, mode: str) -> None:
+        self.old_mods_table.blockSignals(True)
+        try:
+            for r in range(self.old_mods_table.rowCount()):
+                c0 = self.old_mods_table.item(r, 0)
+                c4 = self.old_mods_table.item(r, 4)
+                if c0 is None:
+                    continue
+                if mode == "all":
+                    c0.setCheckState(QtCore.Qt.CheckState.Checked)
+                elif mode == "none":
+                    c0.setCheckState(QtCore.Qt.CheckState.Unchecked)
+                elif mode == "pinned":
+                    pinned = c4 is not None and c4.checkState() == QtCore.Qt.CheckState.Checked
+                    c0.setCheckState(
+                        QtCore.Qt.CheckState.Checked if pinned else QtCore.Qt.CheckState.Unchecked
+                    )
+        finally:
+            self.old_mods_table.blockSignals(False)
+
+    def _bulk_new_include(self, mode: str) -> None:
+        for r in range(self.new_mods_table.rowCount()):
+            c0 = self.new_mods_table.item(r, 0)
+            c4 = self.new_mods_table.item(r, 4)
+            if c0 is None:
+                continue
+            if mode == "all":
+                c0.setCheckState(QtCore.Qt.CheckState.Checked)
+            elif mode == "none":
+                c0.setCheckState(QtCore.Qt.CheckState.Unchecked)
+            elif mode == "missing":
+                st = (c4.text() if c4 else "").lower()
+                need = st != "installed"
+                c0.setCheckState(
+                    QtCore.Qt.CheckState.Checked if need else QtCore.Qt.CheckState.Unchecked
+                )
+
+    def _collect_selections(self) -> None:
+        keep_names: list[str] = []
+        pin_names: list[str] = []
+        for r in range(self.old_mods_table.rowCount()):
+            c0 = self.old_mods_table.item(r, 0)
+            c4 = self.old_mods_table.item(r, 4)
+            fname = str(c0.data(QtCore.Qt.ItemDataRole.UserRole) or "") if c0 else ""
+            if not fname:
+                continue
+            if c4 is not None and c4.checkState() == QtCore.Qt.CheckState.Checked:
+                pin_names.append(fname)
+                keep_names.append(fname)
+            elif c0 is not None and c0.checkState() == QtCore.Qt.CheckState.Checked:
+                keep_names.append(fname)
+
+        chosen_ids: set[str] = set()
+        for r in range(self.new_mods_table.rowCount()):
+            c0 = self.new_mods_table.item(r, 0)
+            if c0 is not None and c0.checkState() == QtCore.Qt.CheckState.Checked:
+                chosen_ids.add(str(c0.data(QtCore.Qt.ItemDataRole.UserRole) or ""))
+
+        self.selected_items = [it for it in self.result.items if it.item_id in chosen_ids]
+        self.do_clean_switch = bool(self.clean_switch_chk.isChecked())
+        self.keep_folder_names = keep_names
+        self.pinned_folder_names = pin_names
+        self.backup_untracked = bool(self.backup_chk.isChecked())
+        self.auto_install_after = bool(self.auto_install_chk.isChecked())
+        self.save_pz_preset = bool(self.save_pz_chk.isChecked())
+
+    def _refresh_summary(self) -> None:
+        self._collect_selections()
+        total_old = self.old_mods_table.rowCount()
+        keep_cnt = len(self.keep_folder_names) if self.do_clean_switch else total_old
+        rem_cnt = max(0, total_old - len(self.keep_folder_names)) if self.do_clean_switch else 0
+
+        vault_cnt = 0
+        dl_cnt = 0
+        dl_bytes = 0
+        for it in self.selected_items:
+            v_st, _ = self.vault_status_map.get(it.item_id, ("missing", None))
+            if v_st == "cached":
+                vault_cnt += 1
+            else:
+                dl_cnt += 1
+                dl_bytes += int(it.file_size or 0)
+
+        self.sum_keep_lbl.setText(str(keep_cnt))
+        self.sum_remove_lbl.setText(str(rem_cnt))
+        self.sum_vault_lbl.setText(str(vault_cnt))
+        self.sum_dl_lbl.setText(f"{dl_cnt} ({format_bytes(dl_bytes)})" if dl_bytes > 0 else str(dl_cnt))
+        self.sum_speed_lbl.setText(f"{self.parallel_workers}x Parallel")
+
+        lines = [
+            f"Collection: {self.result.title} ({len(self.selected_items)} of {len(self.result.items)} mods selected)",
+            f"Target Folder: {self.dest_dir}",
+            f"Clean Switch: {'ON — removes ' + str(rem_cnt) + ' old item(s), keeps ' + str(keep_cnt) if self.do_clean_switch else 'OFF — merges with existing mods'}",
+            f"Pinned Forever (Always Keep): {', '.join(self.pinned_folder_names) if self.pinned_folder_names else '(none)'}",
+            f"Vault Instant Deploy: {vault_cnt} mod(s) · SteamCMD Download: {dl_cnt} mod(s) ({self.parallel_workers}x parallel + Smart Auto-Heal retry)",
+            f"Post-Download: {'Auto-install & unwrap to game folder' if self.auto_install_after else 'Stage only'}"
+            + (" + Save PZ saved_modlists.txt preset" if self.save_pz_preset else ""),
+        ]
+        self.summary_detail_box.setPlainText("\n".join(lines))
+
+    def _go_step(self, idx: int) -> None:
+        clamped = max(0, min(2, idx))
+        if clamped == 2:
+            self._refresh_summary()
+        self.stack.setCurrentIndex(clamped)
+        for i, btn in enumerate(self.step_btns):
+            btn.setChecked(i == clamped)
+        self.back_btn.setEnabled(clamped > 0)
+        self.next_btn.setVisible(clamped < 2)
+        self.launch_btn.setVisible(clamped == 2)
+        hints = [
+            f"{len(self.existing_mods)} existing mod(s) found in game folder",
+            f"{len(self.result.items)} mod(s) in collection — uncheck anything you want to exclude",
+            "Ready to install — Smart Auto-Heal will automatically fix & retry transient errors",
+        ]
+        self.step_hint_lbl.setText(hints[clamped])
+
+    def _on_launch_clicked(self) -> None:
+        self._collect_selections()
+        if not self.selected_items and not self.do_clean_switch:
+            QtWidgets.QMessageBox.information(
+                self, "No Mods Selected", "Check at least 1 mod in Step 2 to install."
+            )
+            self._go_step(1)
+            return
+        self.accept()
+
+
 class PinManualModsDialog(QtWidgets.QDialog):
     """Toggle folder/file names to preserve across Clean Switch (.workshopsync_keep.json)."""
 
@@ -1796,6 +2346,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._latest_update: UpdateInfo | None = None
         self._checking_updates: bool = False
         self._loading_settings = False
+        self._open_wizard_on_fetch: bool = False
         self._vault_profiles: list[dict] = []
 
         self.runner = SteamCMDRunner(
@@ -1810,6 +2361,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         self._apply_stylesheet()
         self._load_settings()
+        self._sync_parallel_badge()
         self._repopulate_presets()
         self._refresh_controls()
         self._refresh_breakdown()
@@ -2065,14 +2617,14 @@ class MainWindow(QtWidgets.QMainWindow):
         ctrl_layout.setContentsMargins(14, 12, 14, 12)
         ctrl_layout.setSpacing(8)
 
-        # Row 1: URL + Primary Actions
+        # Row 1: URL + Primary Hero Actions
         row1 = QtWidgets.QHBoxLayout()
         row1.setSpacing(8)
         self.url_edit = QtWidgets.QLineEdit()
         self.url_edit.setObjectName("DarkInput")
         self.url_edit.setMinimumWidth(240)
         self.url_edit.setPlaceholderText(
-            "Paste Steam Workshop URL, mod IDs, or WSYNC1:... share code (or drop a .syncpack file)"
+            "Paste Workshop collection/mod link, IDs, or WSYNC1: share code (or drop .syncpack)"
         )
         self.url_edit.returnPressed.connect(self._on_fetch_clicked)
         row1.addWidget(self.url_edit, stretch=1)
@@ -2082,20 +2634,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.paste_btn.clicked.connect(self._on_paste_clicked)
         row1.addWidget(self.paste_btn)
 
-        self.packs_btn = QtWidgets.QPushButton("Packs ▾")
-        self.packs_btn.setObjectName("SecondaryBtn")
-        self.packs_btn.setToolTip(
-            "Open Saved Custom Packs, import a .syncpack file, or reload Recent Collections"
-        )
-        self.packs_btn.clicked.connect(self._on_packs_clicked)
-        row1.addWidget(self.packs_btn)
-
-        self.fetch_btn = QtWidgets.QPushButton("Fetch Info")
+        self.fetch_btn = QtWidgets.QPushButton("Fetch")
         self.fetch_btn.setObjectName("SecondaryBtn")
+        self.fetch_btn.setToolTip("Fetch collection details from Steam Workshop")
         self.fetch_btn.clicked.connect(self._on_fetch_clicked)
         row1.addWidget(self.fetch_btn)
 
-        self.download_btn = QtWidgets.QPushButton("Download All")
+        self.download_btn = QtWidgets.QPushButton("Install / Switch...")
         self.download_btn.setObjectName("PrimaryBtn")
         self.download_btn.clicked.connect(self._on_download_clicked)
         row1.addWidget(self.download_btn)
@@ -2107,26 +2652,35 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.retry_btn = QtWidgets.QPushButton("Retry Failed")
         self.retry_btn.setObjectName("SecondaryBtn")
+        self.retry_btn.setVisible(False)
         self.retry_btn.clicked.connect(self._on_retry_clicked)
         row1.addWidget(self.retry_btn)
 
+        self.packs_btn = QtWidgets.QPushButton("Packs ▾")
+        self.packs_btn.setObjectName("SecondaryBtn")
+        self.packs_btn.setToolTip(
+            "Open Saved Custom Packs, import a .syncpack file, or reload Recent Collections"
+        )
+        self.packs_btn.clicked.connect(self._on_packs_clicked)
+        row1.addWidget(self.packs_btn)
+
         ctrl_layout.addLayout(row1)
 
-        # Row 2: Game Preset + Destination + Browse + Save Preset + Skip existing
+        # Row 2: Target Game Preset + Destination + Clean Switch + Parallel + Tools
         row2 = QtWidgets.QHBoxLayout()
         row2.setSpacing(8)
 
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.setObjectName("HeaderCombo")
-        self.preset_combo.setMinimumWidth(160)
+        self.preset_combo.setMinimumWidth(175)
         self.preset_combo.setToolTip("Auto-detect mod folder for supported games")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_selected)
         row2.addWidget(self.preset_combo)
 
         self.dest_edit = QtWidgets.QLineEdit()
         self.dest_edit.setObjectName("DarkInput")
-        self.dest_edit.setMinimumWidth(160)
-        self.dest_edit.setPlaceholderText("Destination folder for downloaded mods...")
+        self.dest_edit.setMinimumWidth(220)
+        self.dest_edit.setPlaceholderText("Target game mods folder...")
         row2.addWidget(self.dest_edit, stretch=1)
 
         self.browse_btn = QtWidgets.QPushButton("Browse...")
@@ -2134,41 +2688,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.browse_btn.clicked.connect(self._on_browse_clicked)
         row2.addWidget(self.browse_btn)
 
-        self.save_preset_btn = QtWidgets.QPushButton("+ Save Preset")
-        self.save_preset_btn.setObjectName("SecondaryBtn")
-        self.save_preset_btn.setToolTip("Save this folder as a reusable 1-click preset for any game")
-        self.save_preset_btn.clicked.connect(self._on_save_preset_clicked)
-        row2.addWidget(self.save_preset_btn)
-
-        self.fix_folder_btn = QtWidgets.QPushButton("Fix / Install Folder")
-        self.fix_folder_btn.setObjectName("SecondaryBtn")
-        self.fix_folder_btn.setToolTip(
-            "Unwrap or copy already-downloaded Workshop folders into a game's mods folder"
-        )
-        self.fix_folder_btn.clicked.connect(self._on_fix_folder_clicked)
-        row2.addWidget(self.fix_folder_btn)
-
-        self.skip_chk = QtWidgets.QCheckBox("Skip existing")
-        self.skip_chk.setObjectName("DarkCheck")
-        self.skip_chk.setChecked(True)
-        self.skip_chk.toggled.connect(self._save_settings)
-        row2.addWidget(self.skip_chk)
-
         self.clean_switch_chk = QtWidgets.QCheckBox("Clean Switch")
         self.clean_switch_chk.setObjectName("DarkCheck")
         self.clean_switch_chk.setChecked(True)
         self.clean_switch_chk.setToolTip(
-            "Remove old collection mods & back up untracked manual mods when switching packs (pinned mods stay safe)"
+            "Ask which old mods to Keep vs Remove & auto-backup manual mods when switching packs"
         )
         self.clean_switch_chk.toggled.connect(self._save_settings)
         row2.addWidget(self.clean_switch_chk)
 
+        self.parallel_pill_btn = QtWidgets.QPushButton("2x Parallel")
+        self.parallel_pill_btn.setObjectName("ParallelPillBtn")
+        self.parallel_pill_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.parallel_pill_btn.setToolTip(
+            "Click to cycle concurrent SteamCMD workers (1x–4x, default 2x)"
+        )
+        self.parallel_pill_btn.clicked.connect(self._on_cycle_parallel_workers)
+        row2.addWidget(self.parallel_pill_btn)
+
+        self.tools_btn = QtWidgets.QPushButton("Tools ▾")
+        self.tools_btn.setObjectName("SecondaryBtn")
+        self.tools_btn.setToolTip(
+            "Save preset, unwrap existing folders, export mod list, or toggle Skip Existing"
+        )
+        self.tools_btn.clicked.connect(self._on_tools_clicked)
+        row2.addWidget(self.tools_btn)
+
         ctrl_layout.addLayout(row2)
 
-        # Row 3: Collection Summary Strip + 1-Click Auto-Match Pill
+        # Row 3: Collection Summary Strip + 1-Click Auto-Match & Install Wizard Pills
         row3 = QtWidgets.QHBoxLayout()
         row3.setSpacing(8)
-        self.collection_badge = QtWidgets.QLabel("No collection loaded — paste a link above or drag & drop from browser")
+        self.collection_badge = QtWidgets.QLabel(
+            "No collection loaded — paste a link above or drag & drop from browser"
+        )
         self.collection_badge.setObjectName("InfoBadge")
         row3.addWidget(self.collection_badge, stretch=1)
 
@@ -2177,6 +2730,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.auto_preset_btn.setVisible(False)
         self.auto_preset_btn.clicked.connect(self._on_apply_suggested_preset)
         row3.addWidget(self.auto_preset_btn)
+
+        self.quick_install_wizard_btn = QtWidgets.QPushButton("Install Wizard...")
+        self.quick_install_wizard_btn.setObjectName("UpdatePillBtn")
+        self.quick_install_wizard_btn.setVisible(False)
+        self.quick_install_wizard_btn.setToolTip(
+            "Keep/delete existing game mods, pick collection items, and auto-install"
+        )
+        self.quick_install_wizard_btn.clicked.connect(self._on_open_install_wizard_clicked)
+        row3.addWidget(self.quick_install_wizard_btn)
         ctrl_layout.addLayout(row3)
 
         left_col.addWidget(ctrl_card)
@@ -2268,24 +2830,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.search_edit = QtWidgets.QLineEdit()
         self.search_edit.setObjectName("SearchInput")
         self.search_edit.setPlaceholderText("Filter mod or ID...")
-        self.search_edit.setFixedWidth(160)
+        self.search_edit.setFixedWidth(190)
         self.search_edit.textChanged.connect(self._apply_table_filter)
         table_hdr.addWidget(self.search_edit)
 
-        self.sel_all_btn = QtWidgets.QPushButton("All")
-        self.sel_all_btn.setObjectName("GhostBtnSmall")
-        self.sel_all_btn.clicked.connect(lambda: self._bulk_select("all"))
-        table_hdr.addWidget(self.sel_all_btn)
-
-        self.sel_none_btn = QtWidgets.QPushButton("None")
-        self.sel_none_btn.setObjectName("GhostBtnSmall")
-        self.sel_none_btn.clicked.connect(lambda: self._bulk_select("none"))
-        table_hdr.addWidget(self.sel_none_btn)
-
-        self.sel_updates_btn = QtWidgets.QPushButton("Pending/Updates")
-        self.sel_updates_btn.setObjectName("GhostBtnSmall")
-        self.sel_updates_btn.clicked.connect(lambda: self._bulk_select("updates"))
-        table_hdr.addWidget(self.sel_updates_btn)
+        self.select_menu_btn = QtWidgets.QPushButton("Select ▾")
+        self.select_menu_btn.setObjectName("GhostBtnSmall")
+        self.select_menu_btn.setToolTip("Bulk select All, None, or Pending/Updates")
+        self.select_menu_btn.clicked.connect(self._on_select_menu_clicked)
+        table_hdr.addWidget(self.select_menu_btn)
 
         self.add_mods_btn = QtWidgets.QPushButton("+ Add Mods")
         self.add_mods_btn.setObjectName("GhostBtnSmall")
@@ -2302,12 +2855,6 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.customize_share_btn.clicked.connect(self._on_customize_share_clicked)
         table_hdr.addWidget(self.customize_share_btn)
-
-        self.export_list_btn = QtWidgets.QPushButton("Export List")
-        self.export_list_btn.setObjectName("GhostBtnSmall")
-        self.export_list_btn.setToolTip("Copy mod names & WorkshopItems=... IDs to clipboard")
-        self.export_list_btn.clicked.connect(self._on_export_list)
-        table_hdr.addWidget(self.export_list_btn)
 
         self.verify_sync_btn = QtWidgets.QPushButton("Verify && Sync")
         self.verify_sync_btn.setObjectName("GhostBtnSmall")
@@ -2384,6 +2931,9 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl_active_cap.setObjectName("CardCaption")
         active_hdr.addWidget(lbl_active_cap)
         active_hdr.addStretch(1)
+        self.active_workers_pill = QtWidgets.QLabel("2x Parallel")
+        self.active_workers_pill.setObjectName("DeltaPillBlue")
+        active_hdr.addWidget(self.active_workers_pill)
         self.active_batch_pill = QtWidgets.QLabel("Batch —")
         self.active_batch_pill.setObjectName("DeltaPillNeutral")
         active_hdr.addWidget(self.active_batch_pill)
@@ -2420,6 +2970,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.session_volume_label.setObjectName("MetricSub")
         active_stats_row.addWidget(self.session_volume_label)
         active_layout.addLayout(active_stats_row)
+
+        self.active_workers_label = QtWidgets.QLabel("")
+        self.active_workers_label.setObjectName("MetricSub")
+        self.active_workers_label.setWordWrap(True)
+        self.active_workers_label.setVisible(False)
+        active_layout.addWidget(self.active_workers_label)
 
         right_col.addWidget(active_card)
 
@@ -2553,6 +3109,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.retries_spin.setFixedWidth(120)
         self.retries_spin.valueChanged.connect(self._save_settings)
         eng_layout.addRow(self._make_form_label("Automatic retry attempts:"), self.retries_spin)
+
+        self.parallel_spin = QtWidgets.QSpinBox()
+        self.parallel_spin.setObjectName("DarkSpin")
+        self.parallel_spin.setRange(1, 4)
+        self.parallel_spin.setValue(2)
+        self.parallel_spin.setFixedWidth(120)
+        self.parallel_spin.setToolTip(
+            "Concurrent isolated SteamCMD sandboxes (default 2x; anonymous downloads only)"
+        )
+        self.parallel_spin.valueChanged.connect(self._on_parallel_spin_changed)
+        eng_layout.addRow(
+            self._make_form_label("Parallel SteamCMD workers (1–4):"), self.parallel_spin
+        )
+
+        self.wizard_chk = QtWidgets.QCheckBox(
+            "Show interactive Install Wizard (Keep/Exclude mods & Auto-Install) before downloading"
+        )
+        self.wizard_chk.setObjectName("DarkCheck")
+        self.wizard_chk.setChecked(True)
+        self.wizard_chk.toggled.connect(self._save_settings)
+        eng_layout.addRow(self.wizard_chk)
+
+        self.skip_chk = QtWidgets.QCheckBox(
+            "Skip existing up-to-date mods when downloading (also in Tools ▾)"
+        )
+        self.skip_chk.setObjectName("DarkCheck")
+        self.skip_chk.setChecked(True)
+        self.skip_chk.toggled.connect(self._save_settings)
+        eng_layout.addRow(self.skip_chk)
 
         self.sound_chk = QtWidgets.QCheckBox("Play subtle notification sound when collection finishes")
         self.sound_chk.setObjectName("DarkCheck")
@@ -2891,12 +3476,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setStyleSheet(
             """
             QWidget#RootShell {
-                background-color: #0b0f17;
+                background-color: #090d16;
                 color: #f1f5f9;
                 font-family: "Segoe UI", sans-serif;
             }
             QFrame#LeftRail {
-                background-color: #0f1520;
+                background-color: #0d1320;
                 border-right: 1px solid #1b2537;
             }
             QLabel#BrandBadge {
@@ -3117,17 +3702,36 @@ class MainWindow(QtWidgets.QMainWindow):
                 border-color: #38bdf8;
             }
             QPushButton#PrimaryBtn {
-                background-color: #2563eb;
+                background: qlineargradient(
+                    x1: 0, y1: 0, x2: 1, y2: 0,
+                    stop: 0 #2563eb, stop: 1 #0ea5e9
+                );
                 color: #ffffff;
-                border: none;
+                border: 1px solid rgba(125, 211, 252, 0.35);
                 border-radius: 8px;
-                padding: 6px 14px;
+                padding: 6px 15px;
                 min-height: 20px;
                 font-size: 12px;
                 font-weight: 700;
             }
             QPushButton#PrimaryBtn:hover {
-                background-color: #3b82f6;
+                background: qlineargradient(
+                    x1: 0, y1: 0, x2: 1, y2: 0,
+                    stop: 0 #3b82f6, stop: 1 #38bdf8
+                );
+            }
+            QPushButton#ParallelPillBtn {
+                background-color: rgba(139, 92, 246, 0.14);
+                color: #c4b5fd;
+                border: 1px solid rgba(139, 92, 246, 0.38);
+                border-radius: 8px;
+                padding: 5px 11px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            QPushButton#ParallelPillBtn:hover {
+                background-color: rgba(139, 92, 246, 0.25);
+                color: #ede9fe;
             }
             QPushButton#PrimaryBtn:disabled {
                 background-color: #1b2842;
@@ -3366,6 +3970,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.batch_spin.setValue(data["batch_size"])
             if isinstance(data.get("max_retries"), int) and 1 <= data["max_retries"] <= 10:
                 self.retries_spin.setValue(data["max_retries"])
+            if isinstance(data.get("parallel_workers"), int) and 1 <= data["parallel_workers"] <= 4:
+                self.parallel_spin.setValue(data["parallel_workers"])
+            if isinstance(data.get("show_install_wizard"), bool):
+                self.wizard_chk.setChecked(data["show_install_wizard"])
             if isinstance(data.get("play_sound"), bool):
                 self.sound_chk.setChecked(data["play_sound"])
             if isinstance(data.get("auto_setup_game"), bool):
@@ -3414,6 +4022,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "clean_switch_enabled": bool(self.clean_switch_chk.isChecked()),
             "batch_size": int(self.batch_spin.value()),
             "max_retries": int(self.retries_spin.value()),
+            "parallel_workers": int(self.parallel_spin.value()),
+            "show_install_wizard": bool(self.wizard_chk.isChecked()),
             "play_sound": bool(self.sound_chk.isChecked()),
             "auto_setup_game": bool(self.auto_setup_chk.isChecked()),
             "auto_check_updates": bool(self.auto_update_chk.isChecked()),
@@ -3550,13 +4160,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.preset_combo.setEnabled(idle)
         self.dest_edit.setEnabled(idle)
         self.browse_btn.setEnabled(idle)
-        self.save_preset_btn.setEnabled(idle)
-        self.fix_folder_btn.setEnabled(idle)
+        self.tools_btn.setEnabled(idle)
+        self.parallel_pill_btn.setEnabled(idle)
         self.skip_chk.setEnabled(idle)
         self.clean_switch_chk.setEnabled(idle)
         self.layout_combo.setEnabled(idle)
         self.batch_spin.setEnabled(idle)
         self.retries_spin.setEnabled(idle)
+        self.parallel_spin.setEnabled(idle)
+        self.wizard_chk.setEnabled(idle)
         self.sound_chk.setEnabled(idle)
         self.auto_setup_chk.setEnabled(idle)
         self.steam_api_key_edit.setEnabled(idle)
@@ -3578,15 +4190,96 @@ class MainWindow(QtWidgets.QMainWindow):
         self.password_edit.setEnabled(idle and self.use_login_chk.isChecked())
         self.download_btn.setEnabled(idle)
         self.stop_btn.setEnabled(self._is_busy)
-        self.retry_btn.setEnabled(idle and bool(self._failed_ids))
-        self.sel_all_btn.setEnabled(idle)
-        self.sel_none_btn.setEnabled(idle)
-        self.sel_updates_btn.setEnabled(idle)
+        has_failed = bool(self._failed_ids)
+        self.retry_btn.setVisible(has_failed)
+        self.retry_btn.setEnabled(idle and has_failed)
+        self.select_menu_btn.setEnabled(idle)
         self.add_mods_btn.setEnabled(idle)
         has_items = self._current_result is not None and bool(self._current_result.items)
         self.customize_share_btn.setEnabled(idle and has_items)
         self.verify_sync_btn.setEnabled(idle and self._current_result is not None)
+        self.quick_install_wizard_btn.setVisible(idle and has_items)
         self._update_download_button_label()
+
+    def _sync_parallel_badge(self) -> None:
+        workers = max(1, min(4, int(self.parallel_spin.value())))
+        label = f"{workers}x Parallel" if workers > 1 else "1x Worker"
+        self.parallel_pill_btn.setText(label)
+        self.active_workers_pill.setText(label)
+
+    def _on_parallel_spin_changed(self) -> None:
+        self._sync_parallel_badge()
+        self._save_settings()
+
+    def _on_cycle_parallel_workers(self) -> None:
+        if self._is_busy:
+            return
+        cur = int(self.parallel_spin.value())
+        nxt = 1 if cur >= 4 else cur + 1
+        self.parallel_spin.setValue(nxt)
+        self.footer_status_label.setText(
+            f"SteamCMD Speed Mode set to {nxt}x concurrent worker(s)."
+        )
+
+    def _on_tools_clicked(self) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #131a26; color: #f1f5f9; border: 1px solid #26354d; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1e3a5f; }"
+            "QMenu::item:disabled { color: #64748b; }"
+        )
+        act_wizard = menu.addAction("Open Install Wizard (Keep/Exclude)...")
+        act_wizard.setEnabled(self._current_result is not None and bool(self._current_result.items) and not self._is_busy)
+        act_quick = menu.addAction("Quick Download (Skip Wizard)")
+        act_quick.setEnabled(not self._is_busy)
+        menu.addSeparator()
+        act_save_preset = menu.addAction("+ Save Current Folder as Game Preset...")
+        act_fix = menu.addAction("Fix / Unwrap Existing Folder to Game...")
+        act_export = menu.addAction("Export Mod IDs & PZ Config to Clipboard")
+        act_export.setEnabled(self._current_result is not None and bool(self._current_result.items))
+        menu.addSeparator()
+        act_skip = menu.addAction("Skip Existing Up-to-Date Mods")
+        act_skip.setCheckable(True)
+        act_skip.setChecked(self.skip_chk.isChecked())
+
+        chosen = menu.exec(
+            self.tools_btn.mapToGlobal(QtCore.QPoint(0, self.tools_btn.height()))
+        )
+        if chosen is None:
+            return
+        if chosen == act_wizard:
+            self._on_open_install_wizard_clicked()
+        elif chosen == act_quick:
+            self._on_download_clicked(force_skip_wizard=True)
+        elif chosen == act_save_preset:
+            self._on_save_preset_clicked()
+        elif chosen == act_fix:
+            self._on_fix_folder_clicked()
+        elif chosen == act_export:
+            self._on_export_list()
+        elif chosen == act_skip:
+            self.skip_chk.setChecked(act_skip.isChecked())
+
+    def _on_select_menu_clicked(self) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #131a26; color: #f1f5f9; border: 1px solid #26354d; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1e3a5f; }"
+        )
+        a_all = menu.addAction("Select All Mods")
+        a_none = menu.addAction("Select None")
+        a_upd = menu.addAction("Select Pending & Updates Only")
+        chosen = menu.exec(
+            self.select_menu_btn.mapToGlobal(QtCore.QPoint(0, self.select_menu_btn.height()))
+        )
+        if chosen == a_all:
+            self._bulk_select("all")
+        elif chosen == a_none:
+            self._bulk_select("none")
+        elif chosen == a_upd:
+            self._bulk_select("updates")
 
     def _selected_item_ids(self) -> list[str]:
         if not self._current_result:
@@ -3603,14 +4296,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_download_button_label(self) -> None:
         if not self._current_result or not self._current_result.items:
-            self.download_btn.setText("Download All")
+            self.download_btn.setText("Install / Switch...")
             return
         total = len(self._current_result.items)
         sel = len(self._selected_item_ids())
         if sel == total:
-            self.download_btn.setText("Download All")
+            self.download_btn.setText("Install / Switch...")
         else:
-            self.download_btn.setText(f"Download ({sel})")
+            self.download_btn.setText(f"Install ({sel})")
 
     def _on_paste_clicked(self) -> None:
         clip = QtWidgets.QApplication.clipboard().text().strip()
@@ -3854,7 +4547,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         return res, {"pack_id": "", "author": "", "notes": ""}
 
-    def _on_fetch_clicked(self) -> None:
+    def _on_fetch_clicked(self, open_wizard: bool = False) -> None:
         raw_input = self.url_edit.text().strip()
         if not raw_input:
             QtWidgets.QMessageBox.information(
@@ -3864,6 +4557,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._is_busy:
             return
 
+        self._open_wizard_on_fetch = bool(open_wizard)
         self._save_settings()
         self._is_busy = True
         self._failed_ids = []
@@ -3887,6 +4581,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._pending_share_meta = meta
                 self.signals.fetch_succeeded.emit(raw_input, res, True)
             except Exception as exc:
+                self._open_wizard_on_fetch = False
                 self.signals.worker_failed.emit(str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -3937,7 +4632,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._save_settings()
         return effective_dest, effective_layout, unwrap, strategy
 
-    def _on_download_clicked(self) -> None:
+    def _on_open_install_wizard_clicked(self) -> None:
+        self._on_download_clicked(force_wizard=True)
+
+    def _on_download_clicked(
+        self,
+        force_wizard: bool = False,
+        force_skip_wizard: bool = False,
+    ) -> None:
         raw_input = self.url_edit.text().strip()
         dest_text = self.dest_edit.text().strip()
         if not raw_input and self._current_result and self._current_result.items:
@@ -3958,47 +4660,113 @@ class MainWindow(QtWidgets.QMainWindow):
         explicit_items: list[WorkshopItem] | None = None
         clean_switch = False
         backup_untracked = True
-        if self._current_result and (
+        extra_keep_names: list[str] = []
+        auto_install_after = True
+        save_pz_preset = False
+
+        loaded_matches = self._current_result is not None and (
             self._loaded_url_key == raw_input or self._current_result.source_id == raw_input
-        ):
-            selected_ids = set(self._selected_item_ids())
-            if not selected_ids:
-                QtWidgets.QMessageBox.information(
+        )
+        use_wizard = (force_wizard or self.wizard_chk.isChecked()) and not force_skip_wizard
+
+        if use_wizard and not loaded_matches:
+            self._on_fetch_clicked(open_wizard=True)
+            return
+
+        if self._current_result and loaded_matches:
+            effective_dest, effective_layout, _unwrap, _strategy = self._resolve_effective_target(
+                self._current_result.app_id
+            )
+            if use_wizard:
+                loc_map = check_items_local_status(
+                    effective_dest,
+                    self._current_result.app_id,
+                    self._current_result.items,
+                    effective_layout,
+                )
+                v_map = check_vault_status(
+                    self._current_vault_dir(),
+                    self._current_result.app_id,
+                    self._current_result.items,
+                )
+                wiz = InstallWizardDialog(
                     self,
-                    "No Mods Selected",
-                    "Check at least one mod in the queue (or click 'All') to download.",
+                    self._current_result,
+                    effective_dest,
+                    local_status_map=loc_map,
+                    vault_status_map=v_map,
+                    clean_switch_default=self.clean_switch_chk.isChecked(),
+                    parallel_workers=int(self.parallel_spin.value()),
                 )
-                return
-            if len(selected_ids) < len(self._current_result.items):
-                explicit_items = [
-                    it for it in self._current_result.items if it.item_id in selected_ids
-                ]
-            elif self.clean_switch_chk.isChecked():
-                effective_dest, _eff_layout, _unwrap, _strategy = self._resolve_effective_target(
-                    self._current_result.app_id
-                )
-                active = read_active_game_profile(effective_dest)
-                target_col_id = self._collection_id_for_result(self._current_result)
-                active_col_id = str(active.get("collection_id") or "") if active else ""
-                if active is None or active_col_id != target_col_id:
-                    preview = preview_clean_switch(
-                        effective_dest,
-                        self._current_result.app_id,
-                        self._current_result.items,
-                        self._current_vault_dir(),
+                if wiz.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                    return
+
+                chosen_ids = {it.item_id for it in wiz.selected_items}
+                if not chosen_ids and not wiz.do_clean_switch:
+                    return
+                if wiz.pinned_folder_names:
+                    try:
+                        existing_pins = read_kept_mod_names(effective_dest)
+                        merged_pins = list(dict.fromkeys([*existing_pins, *wiz.pinned_folder_names]))
+                        set_kept_mod_names(effective_dest, merged_pins)
+                    except OSError:
+                        pass
+
+                explicit_items = list(wiz.selected_items)
+                clean_switch = wiz.do_clean_switch
+                backup_untracked = wiz.backup_untracked
+                extra_keep_names = list(wiz.keep_folder_names)
+                auto_install_after = wiz.auto_install_after
+                save_pz_preset = wiz.save_pz_preset
+
+                self.mods_table.blockSignals(True)
+                try:
+                    for it in self._current_result.items:
+                        row = self._row_by_id.get(it.item_id)
+                        if row is not None and self.mods_table.item(row, 0) is not None:
+                            self.mods_table.item(row, 0).setCheckState(
+                                QtCore.Qt.CheckState.Checked
+                                if it.item_id in chosen_ids
+                                else QtCore.Qt.CheckState.Unchecked
+                            )
+                finally:
+                    self.mods_table.blockSignals(False)
+            else:
+                selected_ids = set(self._selected_item_ids())
+                if not selected_ids:
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        "No Mods Selected",
+                        "Check at least one mod in the queue (or use Select ▾ -> Select All) to download.",
                     )
-                    if preview.get("remove_paths") or preview.get("backup_paths"):
-                        dlg = CleanSwitchConfirmDialog(
-                            self,
-                            self._current_result.title,
+                    return
+                if len(selected_ids) < len(self._current_result.items):
+                    explicit_items = [
+                        it for it in self._current_result.items if it.item_id in selected_ids
+                    ]
+                elif self.clean_switch_chk.isChecked():
+                    active = read_active_game_profile(effective_dest)
+                    target_col_id = self._collection_id_for_result(self._current_result)
+                    active_col_id = str(active.get("collection_id") or "") if active else ""
+                    if active is None or active_col_id != target_col_id:
+                        preview = preview_clean_switch(
                             effective_dest,
-                            preview,
-                            len(self._current_result.items),
+                            self._current_result.app_id,
+                            self._current_result.items,
+                            self._current_vault_dir(),
                         )
-                        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-                            return
-                        clean_switch = True
-                        backup_untracked = dlg.backup_untracked()
+                        if preview.get("remove_paths") or preview.get("backup_paths"):
+                            dlg = CleanSwitchConfirmDialog(
+                                self,
+                                self._current_result.title,
+                                effective_dest,
+                                preview,
+                                len(self._current_result.items),
+                            )
+                            if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                                return
+                            clean_switch = True
+                            backup_untracked = dlg.backup_untracked()
 
         self._save_settings()
         self._start_download(
@@ -4007,6 +4775,9 @@ class MainWindow(QtWidgets.QMainWindow):
             explicit_items=explicit_items,
             clean_switch=clean_switch,
             backup_untracked=backup_untracked,
+            extra_keep_names=extra_keep_names,
+            auto_install_after=auto_install_after,
+            save_pz_preset=save_pz_preset,
         )
 
     def _on_retry_clicked(self) -> None:
@@ -4022,6 +4793,9 @@ class MainWindow(QtWidgets.QMainWindow):
         explicit_items: list[WorkshopItem] | None = None,
         clean_switch: bool = False,
         backup_untracked: bool = True,
+        extra_keep_names: Sequence[str] = (),
+        auto_install_after: bool = True,
+        save_pz_preset: bool = False,
     ) -> None:
         use_login = self.use_login_chk.isChecked()
         username = self.username_edit.text().strip() if use_login else "anonymous"
@@ -4039,6 +4813,8 @@ class MainWindow(QtWidgets.QMainWindow):
         skip_existing = self.skip_chk.isChecked()
         batch_size = int(self.batch_spin.value())
         max_retries = int(self.retries_spin.value())
+        parallel_workers = int(self.parallel_spin.value())
+        keep_list = list(extra_keep_names)
 
         self._is_busy = True
         self._last_scrolled_id = None
@@ -4050,7 +4826,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.speed_badge.style().polish(self.speed_badge)
         self.stop_btn.setText("Stop")
         self._set_status_pill("Downloading", "active")
-        self.footer_status_label.setText("Preparing SteamCMD download...")
+        self.footer_status_label.setText(
+            f"Preparing {parallel_workers}x parallel SteamCMD engine..."
+            if parallel_workers > 1
+            else "Preparing SteamCMD download..."
+        )
         self._refresh_controls()
 
         existing_result = self._current_result
@@ -4090,6 +4870,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 effective_dest, effective_layout, unwrap, strategy = self._resolve_effective_target(
                     result.app_id
                 )
+                if not auto_install_after:
+                    effective_dest = dest_dir
+                    effective_layout = self._current_layout_code()
 
                 profile_id = self._collection_id_for_result(result)
                 try:
@@ -4105,6 +4888,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         result.app_id,
                         vault_dir,
                         backup_untracked=backup_untracked,
+                        extra_keep_names=keep_list,
                     )
 
                 search_dirs: list[Path] = [Path(p) for p in self._known_download_dirs]
@@ -4130,15 +4914,21 @@ class MainWindow(QtWidgets.QMainWindow):
                     strategy=strategy,
                     local_search_dirs=search_dirs,
                     vault_dir=vault_dir,
+                    parallel_workers=parallel_workers,
                 )
 
-                if not summary.cancelled:
+                if not summary.cancelled and auto_install_after:
                     self._sync_active_profile_for_result(
                         effective_dest,
                         result,
                         effective_layout,
                         collection_id=profile_id,
                     )
+                    if save_pz_preset and result.app_id == "108600":
+                        try:
+                            export_pz_modlist_preset(effective_dest, result.title)
+                        except Exception:
+                            pass
 
                 self.signals.download_finished.emit(summary)
             except Exception as exc:
@@ -4547,6 +5337,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.active_batch_pill.setText(
                 f"Batch {tel.batch_num}/{tel.total_batches} · Try {tel.attempt}/{tel.max_retries}"
             )
+        if getattr(tel, "active_workers", 1) > 1:
+            self.active_workers_pill.setText(f"{tel.active_workers}x Parallel")
+        else:
+            self._sync_parallel_badge()
+        summaries = getattr(tel, "worker_summaries", ())
+        if summaries and len(summaries) > 1:
+            self.active_workers_label.setText("   |   ".join(summaries))
+            self.active_workers_label.setVisible(True)
+        else:
+            self.active_workers_label.setVisible(False)
         self.session_volume_label.setText(
             f"Session: {format_bytes(tel.total_downloaded_bytes)}"
         )
@@ -5061,9 +5861,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_suggested_preset_banner()
             self._set_status_pill("Ready", "done")
             self.footer_status_label.setText(
-                auto_msg or f"Loaded {len(result.items)} mod(s). Ready to download."
+                auto_msg or f"Loaded {len(result.items)} mod(s). Ready to install."
             )
             self._refresh_controls()
+            if self._open_wizard_on_fetch:
+                self._open_wizard_on_fetch = False
+                QtCore.QTimer.singleShot(50, self._on_open_install_wizard_clicked)
 
     @QtCore.Slot(object)
     def _on_download_finished(self, summary: DownloadSummary) -> None:
@@ -5146,9 +5949,11 @@ class MainWindow(QtWidgets.QMainWindow):
         box.setWindowTitle("Download Complete")
         text = (
             f"All {summary.total} mod(s) are ready!\n\n"
-            f"Downloaded: {summary.downloaded}\n"
+            f"Downloaded / Installed: {summary.downloaded}\n"
             f"Skipped (already up to date): {summary.skipped}"
         )
+        if getattr(summary, "auto_healed", 0) > 0:
+            text += f"\nSmart Auto-Heal repaired & recovered: {summary.auto_healed} mod(s)"
         if summary.downloaded >= 3:
             text += (
                 "\n\nFree & open-source by Off-Script Studios — "
@@ -5829,6 +6634,11 @@ def main() -> None:
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()
+    for arg in sys.argv[1:]:
+        cand = Path(arg)
+        if cand.suffix.lower() == ".syncpack" and cand.is_file():
+            QtCore.QTimer.singleShot(250, lambda p=cand: window._load_syncpack_file(p))
+            break
     sys.exit(app.exec())
 
 

@@ -6,8 +6,10 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -25,6 +27,7 @@ from steam_api import WorkshopItem, clean_mod_title, format_bytes
 
 STEAMCMD_ZIP_URL = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip"
 MANIFEST_FILENAME = ".offscript_manifest.json"
+_MANIFEST_LOCK = threading.RLock()
 
 _FORBIDDEN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -57,6 +60,7 @@ class DownloadSummary:
     failed_reasons: dict[str, str] = field(default_factory=dict)
     cancelled: bool = False
     needs_steam_login: bool = False
+    auto_healed: int = 0
 
 
 @dataclass
@@ -79,6 +83,8 @@ class LiveTelemetry:
     attempt: int
     max_retries: int
     status_text: str
+    active_workers: int = 1
+    worker_summaries: tuple[str, ...] = ()
 
 
 def get_runtime_data_dir() -> Path:
@@ -294,11 +300,8 @@ def _move_mod_directory(src: Path, dst: Path) -> None:
     last_exc: OSError | None = None
     for attempt in range(5):
         try:
-            if dst.exists():
-                if dst.is_dir():
-                    shutil.rmtree(dst)
-                else:
-                    dst.unlink()
+            if dst.exists() or dst.is_symlink():
+                _make_writable_and_remove(dst)
             shutil.move(str(src), str(dst))
             return
         except OSError as exc:
@@ -1035,6 +1038,155 @@ def find_local_cached_mod(
     return None
 
 
+def _make_writable_and_remove(path: Path) -> None:
+    """Clear read-only attributes on Windows and remove a file or directory tree safely."""
+    target = Path(path)
+    if not target.exists() and not target.is_symlink():
+        return
+
+    def _on_rm_error(func: Callable, err_path: str, _exc_info: object) -> None:
+        try:
+            os.chmod(err_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(err_path)
+
+    for attempt in range(3):
+        try:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, onerror=_on_rm_error)
+            else:
+                try:
+                    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                target.unlink(missing_ok=True)
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
+def _merge_save_manifest(dest_dir: Path, updates: dict[str, dict]) -> dict[str, dict]:
+    """Thread-safe merge of `updates` into `<dest_dir>/.offscript_manifest.json`."""
+    with _MANIFEST_LOCK:
+        merged = load_manifest(dest_dir)
+        merged.update(updates)
+        save_manifest(dest_dir, merged)
+        return merged
+
+
+def heal_failed_item_state(
+    staging_dir: Path,
+    steamcmd_dir: Path,
+    app_id: str,
+    item_id: str,
+    reason: str = "",
+) -> list[str]:
+    """Diagnose and clean partial downloads, locks, or corrupt SteamCMD cache before retry."""
+    actions: list[str] = []
+    staging_dir = Path(staging_dir)
+    steamcmd_dir = Path(steamcmd_dir)
+    eff_app = str(app_id or "").strip()
+    eff_id = str(item_id or "").strip()
+
+    ws_root = staging_dir / "steamapps" / "workshop"
+    candidates = [
+        ws_root / "content" / eff_app / eff_id,
+        ws_root / "downloads" / eff_app / eff_id,
+        ws_root / "temp" / eff_app / eff_id,
+    ]
+    for cand in candidates:
+        try:
+            if cand.exists():
+                _make_writable_and_remove(cand)
+                actions.append(f"cleared partial {cand.parent.name}/{eff_id}")
+        except OSError:
+            pass
+
+    acf_file = ws_root / f"appworkshop_{eff_app}.acf"
+    try:
+        if acf_file.is_file():
+            acf_file.unlink(missing_ok=True)
+            actions.append(f"reset appworkshop_{eff_app}.acf")
+    except OSError:
+        pass
+
+    low_reason = (reason or "").lower()
+    if any(
+        tok in low_reason
+        for tok in ("timeout", "fail", "corrupt", "missing", "error", "disk", "move", "empty", "crash")
+    ) or not low_reason:
+        for cache_name in ("appcache", "depotcache"):
+            cdir = steamcmd_dir / cache_name
+            try:
+                if cdir.is_dir():
+                    _make_writable_and_remove(cdir)
+                    actions.append(f"cleared steamcmd/{cache_name}")
+            except OSError:
+                pass
+
+    return actions
+
+
+def prepare_steamcmd_worker_dir(
+    primary_steamcmd_dir: Path,
+    worker_index: int,
+    force_reseed: bool = False,
+) -> Path:
+    """Provision an isolated SteamCMD sandbox directory for concurrent worker `worker_index`."""
+    primary = Path(primary_steamcmd_dir)
+    worker_dir = primary.parent / "steamcmd_workers" / f"worker_{int(worker_index)}"
+    worker_dir.mkdir(parents=True, exist_ok=True)
+
+    if force_reseed:
+        for stale in ("appcache", "depotcache", "logs"):
+            p = worker_dir / stale
+            if p.exists():
+                try:
+                    _make_writable_and_remove(p)
+                except OSError:
+                    pass
+
+    static_files = (
+        "steamcmd.exe",
+        "steamclient.dll",
+        "steamclient64.dll",
+        "tier0_s.dll",
+        "tier0_s64.dll",
+        "vstdlib_s.dll",
+        "vstdlib_s64.dll",
+        "crashhandler.dll",
+        "steamerrorreporter.exe",
+    )
+    static_dirs = ("package", "public", "steam", "linux32")
+
+    for fname in static_files:
+        src = primary / fname
+        dst = worker_dir / fname
+        if src.is_file() and (force_reseed or not dst.exists()):
+            shutil.copy2(src, dst)
+
+    for dname in static_dirs:
+        src_d = primary / dname
+        dst_d = worker_dir / dname
+        if src_d.is_dir() and (force_reseed or not dst_d.exists()):
+            if dst_d.exists():
+                try:
+                    _make_writable_and_remove(dst_d)
+                except OSError:
+                    pass
+            shutil.copytree(src_d, dst_d, dirs_exist_ok=True)
+
+    exe = worker_dir / "steamcmd.exe"
+    if not exe.is_file():
+        raise FileNotFoundError(
+            f"SteamCMD executable missing when preparing worker {worker_index}: {exe}"
+        )
+    return worker_dir
+
+
 class SteamCMDRunner:
     """Manages downloading SteamCMD, bootstrapping it, and running workshop batches."""
 
@@ -1055,6 +1207,8 @@ class SteamCMDRunner:
         self._cancel_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
+        self._children_lock = threading.Lock()
+        self._active_children: list[SteamCMDRunner] = []
 
     def reset_cancel(self) -> None:
         self._cancel_event.clear()
@@ -1069,6 +1223,10 @@ class SteamCMDRunner:
             proc = self._active_proc
         if proc and proc.poll() is None:
             self._terminate_process_tree(proc)
+        with self._children_lock:
+            children = list(self._active_children)
+        for child in children:
+            child.cancel()
 
     def _terminate_process_tree(self, proc: subprocess.Popen[str]) -> None:
         if os.name == "nt":
@@ -1315,8 +1473,10 @@ class SteamCMDRunner:
         strategy: str = "",
         local_search_dirs: Sequence[Path] = (),
         vault_dir: Path | None = None,
+        parallel_workers: int = 2,
+        _skip_recovery: bool = False,
     ) -> DownloadSummary:
-        """Download all given Workshop items in batches with live telemetry and retries."""
+        """Download all given Workshop items in batches with live telemetry, Vault reuse, and retries."""
         self.reset_cancel()
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1344,7 +1504,8 @@ class SteamCMDRunner:
             for item in items
         }
 
-        manifest = load_manifest(dest_dir)
+        with _MANIFEST_LOCK:
+            manifest = load_manifest(dest_dir)
         effective_unwrap = tuple(unwrap_subdirs) or (("mods",) if app_id == "108600" else ())
         effective_strategy = strategy or ("pz_mods" if app_id == "108600" else "unwrap_or_clean")
 
@@ -1459,7 +1620,7 @@ class SteamCMDRunner:
                 self.on_item_status(item.item_id, "Queued")
 
         if pre_manifest_dirty:
-            save_manifest(dest_dir, manifest)
+            _merge_save_manifest(dest_dir, manifest)
 
         completed_count = skipped_count + reused_count
 
@@ -1477,6 +1638,8 @@ class SteamCMDRunner:
             attempt: int = 0,
             total_attempts: int = max(1, int(max_retries)),
             status_text: str = "",
+            active_workers: int = 1,
+            worker_summaries: tuple[str, ...] = (),
         ) -> None:
             self.on_telemetry(
                 LiveTelemetry(
@@ -1498,6 +1661,8 @@ class SteamCMDRunner:
                     attempt=attempt,
                     max_retries=total_attempts,
                     status_text=status_text,
+                    active_workers=active_workers,
+                    worker_summaries=worker_summaries,
                 )
             )
 
@@ -1537,10 +1702,12 @@ class SteamCMDRunner:
                 cancelled=True,
             )
 
-        # Choose a space-safe staging directory so SteamCMD's force_install_dir never chokes.
+        # Choose a space-safe per-worker staging directory so concurrent sandboxes never collide.
         created_staging_dir: Path | None = None
         direct_steam_mode = False
-        if layout == "steam":
+        safe_tag = re.sub(r"[^A-Za-z0-9_]", "", self.steamcmd_dir.name) or "main"
+        is_worker_sandbox = self.steamcmd_dir.name.startswith("worker_")
+        if layout == "steam" and not is_worker_sandbox:
             safe_dest = get_space_safe_path(dest_dir)
             if safe_dest is not None:
                 staging_dir = safe_dest
@@ -1554,7 +1721,7 @@ class SteamCMDRunner:
                     raise RuntimeError("Could not find a space-free staging path for SteamCMD.")
                 created_staging_dir = fallback_staging
         else:
-            local_staging = dest_dir / "_steamcmd_staging"
+            local_staging = dest_dir / f"_steamcmd_staging_{safe_tag}_{threading.get_ident()}"
             if local_staging.exists():
                 shutil.rmtree(local_staging, ignore_errors=True)
             safe_local = get_space_safe_path(local_staging)
@@ -1580,10 +1747,48 @@ class SteamCMDRunner:
         last_errors: dict[str, str] = {}
         effective_retries = max(1, int(max_retries))
         effective_batch = max(1, int(batch_size))
+        effective_workers = max(1, min(4, int(parallel_workers)))
+        clean_user = (username or "anonymous").strip().lower()
+        if clean_user not in ("", "anonymous") and effective_workers > 1:
+            self.on_log(
+                "Using 1 SteamCMD worker for Steam account login (prevents duplicate session disconnect)."
+            )
+            effective_workers = 1
 
+        ran_parallel = False
         try:
+            if effective_workers > 1 and len(pending_ids) > 1 and not _skip_recovery:
+                par_dl, pending_ids, last_errors, needs_steam_login, done_delta = (
+                    self._run_parallel_workers(
+                        app_id=app_id,
+                        pending_ids=pending_ids,
+                        item_by_id=item_by_id,
+                        dest_dir=dest_dir,
+                        layout=layout,
+                        batch_size=effective_batch,
+                        max_retries=effective_retries,
+                        username=username,
+                        password=password,
+                        unwrap_subdirs=unwrap_subdirs,
+                        update_outdated=update_outdated,
+                        collision_pool=collision_pool,
+                        strategy=effective_strategy,
+                        vault_path=vault_path,
+                        worker_count=effective_workers,
+                        total=total,
+                        base_completed=completed_count,
+                        skipped_count=skipped_count,
+                        base_dl_bytes=session_completed_bytes,
+                        session_start=session_start,
+                    )
+                )
+                downloaded_count += par_dl
+                completed_count += done_delta
+                failed_ids_live = set(pending_ids)
+                ran_parallel = True
+
             for attempt in range(1, effective_retries + 1):
-                if not pending_ids or self._cancel_event.is_set():
+                if ran_parallel or not pending_ids or self._cancel_event.is_set():
                     break
 
                 validate = attempt > 1
@@ -1806,15 +2011,21 @@ class SteamCMDRunner:
                             status_text=prog_msg,
                         )
 
-                    self._run_process(
-                        [str(exe_path), "+runscript", str(script_path)],
-                        line_cb=_handle_line,
-                        tail_console_log=True,
-                        poll_cb=_poll_live_disk_progress,
-                    )
+                    try:
+                        self._run_process(
+                            [str(exe_path), "+runscript", str(script_path)],
+                            line_cb=_handle_line,
+                            tail_console_log=True,
+                            poll_cb=_poll_live_disk_progress,
+                        )
+                    except Exception as exc:
+                        err_msg = f"SteamCMD process error: {exc}"
+                        self.on_log(f"ERROR in batch {batch_num}: {err_msg}")
+                        for fid in batch:
+                            last_errors[fid] = err_msg
 
                     # Finalize batch on disk and move staging -> final destination.
-                    manifest_dirty = False
+                    batch_manifest_updates: dict[str, dict] = {}
                     for fid in batch:
                         staged_mod = _staging_item_path(fid)
                         final_mod = dest_map[fid]
@@ -1839,7 +2050,7 @@ class SteamCMDRunner:
                                     rel = str(final_mod.relative_to(dest_dir))
                                 except ValueError:
                                     rel = str(final_mod)
-                                manifest[fid] = {
+                                batch_manifest_updates[fid] = {
                                     "title": item_obj.title,
                                     "clean_name": clean_mod_title(item_obj.title),
                                     "app_id": item_obj.app_id or app_id,
@@ -1847,7 +2058,6 @@ class SteamCMDRunner:
                                     "layout": layout,
                                     "paths": [rel],
                                 }
-                                manifest_dirty = True
                                 self.on_item_status(fid, "Done")
                             else:
                                 next_pending.append(fid)
@@ -1889,7 +2099,7 @@ class SteamCMDRunner:
                                             rel_paths.append(str(p.relative_to(dest_dir)))
                                         except ValueError:
                                             rel_paths.append(str(p))
-                                    manifest[fid] = {
+                                    batch_manifest_updates[fid] = {
                                         "title": item_obj.title,
                                         "clean_name": clean_mod_title(item_obj.title),
                                         "app_id": item_obj.app_id or app_id,
@@ -1897,7 +2107,6 @@ class SteamCMDRunner:
                                         "layout": layout,
                                         "paths": rel_paths,
                                     }
-                                    manifest_dirty = True
                                     downloaded_count += 1
                                     completed_count += 1
                                     self.on_item_status(fid, "Done")
@@ -1914,8 +2123,8 @@ class SteamCMDRunner:
                                 elif fid not in last_errors:
                                     self.on_item_status(fid, "Missing (will retry)")
 
-                    if manifest_dirty:
-                        save_manifest(dest_dir, manifest)
+                    if batch_manifest_updates:
+                        _merge_save_manifest(dest_dir, batch_manifest_updates)
 
                     ready_msg = f"{completed_count}/{total} mods ready"
                     self.on_progress(completed_count, total, ready_msg)
@@ -1930,6 +2139,87 @@ class SteamCMDRunner:
                 pending_ids = next_pending
                 failed_ids_live = set(pending_ids)
 
+            auto_healed_count = 0
+            if (
+                not _skip_recovery
+                and pending_ids
+                and not self._cancel_event.is_set()
+                and not needs_steam_login
+            ):
+                recoverable_ids = [
+                    fid
+                    for fid in pending_ids
+                    if "no subscription" not in last_errors.get(fid, "").lower()
+                    and "access denied" not in last_errors.get(fid, "").lower()
+                ]
+                if recoverable_ids:
+                    self.on_log(
+                        f"\n=== Smart Auto-Heal: Diagnosing & retrying {len(recoverable_ids)} failed mod(s) ==="
+                    )
+                    recovered_set: set[str] = set()
+                    for idx_r, fid in enumerate(recoverable_ids, start=1):
+                        if self._cancel_event.is_set():
+                            break
+                        item_obj = item_by_id[fid]
+                        reason = last_errors.get(fid, "Download failed")
+                        self.on_item_status(fid, "Auto-fixing & retrying...")
+                        self.on_progress(
+                            completed_count,
+                            total,
+                            f"Smart Auto-Heal ({idx_r}/{len(recoverable_ids)}) — {clean_mod_title(item_obj.title)}",
+                        )
+                        try:
+                            repairs = heal_failed_item_state(
+                                staging_dir,
+                                self.steamcmd_dir,
+                                item_obj.app_id or app_id,
+                                fid,
+                                reason=reason,
+                            )
+                            if repairs:
+                                self.on_log(
+                                    f"Auto-Heal [{fid}] repaired: {', '.join(repairs)}"
+                                )
+                            time.sleep(1.0)
+                            rec_summary = self.download_items(
+                                app_id=app_id,
+                                items=[item_obj],
+                                dest_dir=dest_dir,
+                                layout=layout,
+                                skip_existing=skip_existing,
+                                batch_size=1,
+                                max_retries=2,
+                                username=username,
+                                password=password,
+                                unwrap_subdirs=effective_unwrap,
+                                update_outdated=update_outdated,
+                                all_items_for_collision=collision_pool,
+                                strategy=effective_strategy,
+                                local_search_dirs=(),
+                                vault_dir=vault_path,
+                                parallel_workers=1,
+                                _skip_recovery=True,
+                            )
+                            if rec_summary.needs_steam_login:
+                                needs_steam_login = True
+                            if fid not in rec_summary.failed_ids and not rec_summary.cancelled:
+                                recovered_set.add(fid)
+                                auto_healed_count += 1
+                                downloaded_count += 1
+                                completed_count += 1
+                                last_errors.pop(fid, None)
+                                failed_ids_live.discard(fid)
+                                self.on_item_status(fid, "Done (Auto-Fixed)")
+                            elif fid in rec_summary.failed_reasons:
+                                last_errors[fid] = rec_summary.failed_reasons[fid]
+                        except Exception as exc:
+                            last_errors[fid] = f"Auto-heal error: {exc}"
+                            self.on_log(f"Auto-Heal failed for {fid}: {exc}")
+
+                    if recovered_set:
+                        pending_ids = [fid for fid in pending_ids if fid not in recovered_set]
+                        failed_ids_live = set(pending_ids)
+
             cancelled = self._cancel_event.is_set()
             if cancelled:
                 for fid in pending_ids:
@@ -1941,9 +2231,8 @@ class SteamCMDRunner:
                 self.on_progress(completed_count, total, final_msg)
                 _emit_telemetry(done=completed_count, status_text=final_msg)
             elif not pending_ids:
-                for fid in pending_ids:
-                    self.on_item_status(fid, "Done")
-                final_msg = f"Complete! {total}/{total} mods ready."
+                heal_note = f" ({auto_healed_count} auto-fixed)" if auto_healed_count else ""
+                final_msg = f"Complete! {total}/{total} mods ready{heal_note}."
                 self.on_progress(total, total, final_msg)
                 _emit_telemetry(done=total, status_text=final_msg)
             else:
@@ -1967,6 +2256,7 @@ class SteamCMDRunner:
                 failed_reasons=failed_reasons,
                 cancelled=cancelled,
                 needs_steam_login=needs_steam_login,
+                auto_healed=auto_healed_count,
             )
         finally:
             try:
@@ -1975,4 +2265,252 @@ class SteamCMDRunner:
             except OSError:
                 pass
             if created_staging_dir is not None and created_staging_dir.exists():
-                shutil.rmtree(created_staging_dir, ignore_errors=True)
+                try:
+                    _make_writable_and_remove(created_staging_dir)
+                except OSError:
+                    shutil.rmtree(created_staging_dir, ignore_errors=True)
+
+    def _run_parallel_workers(
+        self,
+        *,
+        app_id: str,
+        pending_ids: list[str],
+        item_by_id: dict[str, WorkshopItem],
+        dest_dir: Path,
+        layout: str,
+        batch_size: int,
+        max_retries: int,
+        username: str,
+        password: str,
+        unwrap_subdirs: Sequence[str],
+        update_outdated: bool,
+        collision_pool: Sequence[WorkshopItem],
+        strategy: str,
+        vault_path: Path | None,
+        worker_count: int,
+        total: int,
+        base_completed: int,
+        skipped_count: int,
+        base_dl_bytes: int,
+        session_start: float,
+    ) -> tuple[int, list[str], dict[str, str], bool, int]:
+        """Run isolated concurrent SteamCMD sandboxes and return aggregated results."""
+        self.ensure_steamcmd()
+        sorted_ids = sorted(
+            pending_ids,
+            key=lambda fid: int(item_by_id[fid].file_size or 0),
+            reverse=True,
+        )
+        micro_batch = max(1, min(int(batch_size), 8))
+        batches = [
+            sorted_ids[i : i + micro_batch] for i in range(0, len(sorted_ids), micro_batch)
+        ]
+        n_workers = min(max(1, worker_count), len(batches))
+        work_queue: queue.Queue[list[str]] = queue.Queue()
+        for b in batches:
+            work_queue.put(b)
+
+        self.on_log(
+            f"\n=== Parallel SteamCMD Engine: {n_workers} workers across {len(batches)} micro-batches ({len(pending_ids)} mods) ==="
+        )
+
+        state_lock = threading.Lock()
+        done_ids: set[str] = set()
+        failed_ids_set: set[str] = set()
+        agg_errors: dict[str, str] = {}
+        needs_login_flag = False
+        worker_telemetry: dict[int, dict[str, object]] = {}
+        last_agg_emit = 0.0
+
+        def _emit_aggregated(force: bool = False) -> None:
+            nonlocal last_agg_emit
+            now = time.monotonic()
+            if not force and (now - last_agg_emit) < 0.35:
+                return
+            last_agg_emit = now
+            with state_lock:
+                total_speed = sum(float(w.get("speed", 0.0)) for w in worker_telemetry.values())
+                total_dl = base_dl_bytes + sum(int(w.get("bytes", 0)) for w in worker_telemetry.values())
+                summaries: list[str] = []
+                primary_id: str | None = None
+                primary_title = ""
+                primary_bytes = 0
+                primary_exp = 0
+                for wid in sorted(worker_telemetry):
+                    w = worker_telemetry[wid]
+                    st_line = str(w.get("summary") or "").strip()
+                    if st_line:
+                        summaries.append(st_line)
+                    if primary_id is None and w.get("active_id"):
+                        primary_id = str(w["active_id"])
+                        primary_title = str(w.get("active_title") or "")
+                        primary_bytes = int(w.get("active_bytes") or 0)
+                        primary_exp = int(w.get("active_expected") or 0)
+                done_now = base_completed + len(done_ids)
+                fail_now = len(failed_ids_set)
+                msg = (
+                    f"Parallel ({n_workers}x): {done_now}/{total} mods ready"
+                    + (f" — {summaries[0]}" if summaries else "")
+                )
+            self.on_telemetry(
+                LiveTelemetry(
+                    done=done_now,
+                    total=total,
+                    skipped=skipped_count,
+                    failed=fail_now,
+                    active_id=primary_id,
+                    active_title=primary_title or f"{n_workers} Parallel Workers Active",
+                    active_bytes=primary_bytes,
+                    active_expected_bytes=primary_exp,
+                    speed_bps=total_speed,
+                    total_downloaded_bytes=total_dl,
+                    elapsed_sec=now - session_start,
+                    batch_num=max(1, len(batches) - work_queue.qsize()),
+                    total_batches=len(batches),
+                    attempt=1,
+                    max_retries=max_retries,
+                    status_text=msg,
+                    active_workers=n_workers,
+                    worker_summaries=tuple(summaries[:n_workers]),
+                )
+            )
+
+        def _worker_thread(worker_idx: int) -> None:
+            nonlocal needs_login_flag
+            child_runner: SteamCMDRunner | None = None
+            try:
+                worker_dir = prepare_steamcmd_worker_dir(self.steamcmd_dir, worker_idx)
+            except Exception as exc:
+                self.on_log(f"[W{worker_idx}] Sandbox prep failed ({exc}); retrying with clean seed...")
+                try:
+                    worker_dir = prepare_steamcmd_worker_dir(
+                        self.steamcmd_dir, worker_idx, force_reseed=True
+                    )
+                except Exception as exc2:
+                    worker_dir = self.steamcmd_dir
+                    self.on_log(f"[W{worker_idx}] Fallback to primary SteamCMD dir: {exc2}")
+
+            def _c_log(line: str) -> None:
+                self.on_log(f"[W{worker_idx}] {line}")
+
+            def _c_status(fid: str, status: str) -> None:
+                with state_lock:
+                    if status == "Done":
+                        done_ids.add(fid)
+                        failed_ids_set.discard(fid)
+                    elif status.lower().startswith("failed") or status.lower().startswith("retry"):
+                        failed_ids_set.add(fid)
+                self.on_item_status(fid, status)
+
+            def _c_prog(_d: int, _t: int, msg: str) -> None:
+                with state_lock:
+                    done_now = base_completed + len(done_ids)
+                self.on_progress(done_now, total, f"[W{worker_idx}] {msg}")
+
+            def _c_tel(tel: LiveTelemetry) -> None:
+                short_title = (
+                    clean_mod_title(tel.active_title) or tel.active_title or "Working..."
+                )
+                pct_str = ""
+                if tel.active_expected_bytes > 0 and tel.active_bytes > 0:
+                    pct = min(99, int((tel.active_bytes / tel.active_expected_bytes) * 100))
+                    pct_str = f" ({pct}%)"
+                summary_str = (
+                    f"W{worker_idx}: {short_title[:28]}{pct_str}"
+                    if tel.active_id
+                    else f"W{worker_idx}: Syncing..."
+                )
+                with state_lock:
+                    worker_telemetry[worker_idx] = {
+                        "speed": tel.speed_bps,
+                        "bytes": tel.total_downloaded_bytes,
+                        "active_id": tel.active_id,
+                        "active_title": tel.active_title,
+                        "active_bytes": tel.active_bytes,
+                        "active_expected": tel.active_expected_bytes,
+                        "summary": summary_str,
+                    }
+                _emit_aggregated(force=False)
+
+            child_runner = SteamCMDRunner(
+                steamcmd_dir=worker_dir,
+                on_log=_c_log,
+                on_item_status=_c_status,
+                on_progress=_c_prog,
+                on_telemetry=_c_tel,
+            )
+            with self._children_lock:
+                self._active_children.append(child_runner)
+
+            try:
+                while not self._cancel_event.is_set():
+                    try:
+                        chunk_ids = work_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    chunk_items = [item_by_id[fid] for fid in chunk_ids if fid in item_by_id]
+                    try:
+                        sub = child_runner.download_items(
+                            app_id=app_id,
+                            items=chunk_items,
+                            dest_dir=dest_dir,
+                            layout=layout,
+                            skip_existing=True,
+                            batch_size=len(chunk_items),
+                            max_retries=1,
+                            username=username,
+                            password=password,
+                            unwrap_subdirs=unwrap_subdirs,
+                            update_outdated=update_outdated,
+                            all_items_for_collision=collision_pool,
+                            strategy=strategy,
+                            local_search_dirs=(),
+                            vault_dir=vault_path,
+                            parallel_workers=1,
+                            _skip_recovery=True,
+                        )
+                        with state_lock:
+                            if sub.needs_steam_login:
+                                needs_login_flag = True
+                            failed_set = set(sub.failed_ids)
+                            for fid in chunk_ids:
+                                if fid not in failed_set and not sub.cancelled:
+                                    done_ids.add(fid)
+                                    failed_ids_set.discard(fid)
+                                elif fid in failed_set:
+                                    failed_ids_set.add(fid)
+                                    agg_errors[fid] = sub.failed_reasons.get(fid, "Download failed")
+                    except Exception as exc:
+                        err = f"Worker {worker_idx} error: {exc}"
+                        self.on_log(f"[W{worker_idx}] {err}")
+                        with state_lock:
+                            for fid in chunk_ids:
+                                if fid not in done_ids:
+                                    failed_ids_set.add(fid)
+                                    agg_errors[fid] = err
+                    finally:
+                        with state_lock:
+                            if worker_idx in worker_telemetry:
+                                worker_telemetry[worker_idx]["summary"] = f"W{worker_idx}: Idle"
+                                worker_telemetry[worker_idx]["speed"] = 0.0
+                        work_queue.task_done()
+                        _emit_aggregated(force=True)
+            finally:
+                with self._children_lock:
+                    if child_runner in self._active_children:
+                        self._active_children.remove(child_runner)
+
+        threads = [
+            threading.Thread(target=_worker_thread, args=(idx + 1,), daemon=True)
+            for idx in range(n_workers)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        remaining = [fid for fid in pending_ids if fid not in done_ids]
+        for fid in remaining:
+            if fid not in agg_errors and not self._cancel_event.is_set():
+                agg_errors[fid] = "Download incomplete"
+        return len(done_ids), remaining, agg_errors, needs_login_flag, len(done_ids)

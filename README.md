@@ -33,6 +33,8 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 
 ## Key Features
 
+- **Interactive Install Wizard (`InstallWizardDialog`):** Searchable 3-step setup before installing: pick which old mods in your game folder to **Keep**, **Remove**, or **Pin Forever (`Always Keep`)**, search & **Include/Exclude** items from the incoming collection, and enable 1-click **Auto-Install to Game Folder** (plus automatic Project Zomboid `saved_modlists.txt` preset creation).
+- **Parallel SteamCMD Engine (`2x Parallel` default, `1x–4x`) + Smart Auto-Heal:** Runs multiple isolated SteamCMD sandboxes concurrently (`steamcmd_workers/`) for up to 2–4x faster anonymous downloads, and automatically diagnoses & heals locked/partial/corrupted cache states before retrying any failed mod 1-by-1.
 - **Smart Mod Vault & Organized Collections Library (`📦 Vault & Profiles`):** Tracks every fetched/downloaded collection in `vault/collections.json`, displays the active game profile (`.workshopsync_active.json`), supports 1-click **Clean Switch & Install** (deploys cached mods instantly, then downloads only missing/outdated items), **Import Folder to Vault**, **Prune Unused Mods**, and configurable Vault storage location in **Settings**.
 - **Clean Switch Safety & Pinning (`CleanSwitchConfirmDialog`):** Previews old mods to remove, untracked manual mods to back up, instant Vault installs, and mods needing SteamCMD download before touching your game folder. Pin custom/local mods to `.workshopsync_keep.json` so Clean Switch never moves them, or restore any backup via **Restore Backup**.
 
@@ -68,11 +70,11 @@ SteamCMD doesn't support downloading a Steam Workshop **collection URL** directl
 
 ## Installation
 
-### Option 1: 1-Click Install (Recommended — No Python Required)
+### Option 1: Windows Installer (Recommended — No Python Required)
 
-1. Download **`WorkshopSync-Windows.zip`** (or `WorkshopSync.exe`) from [**Releases**](https://github.com/zaylaaurora-byte/WorkshopSync/releases).
-2. Extract the zip and double-click **`Install-App.bat`**.
-3. It installs cleanly to `%LOCALAPPDATA%\WorkshopSync` (no admin prompt required), creates Desktop & Start Menu shortcuts, and launches WorkshopSync.
+1. Download **`WorkshopSync-Setup.exe`** from [**Releases**](https://github.com/zaylaaurora-byte/WorkshopSync/releases) and run it.
+2. Installs cleanly per-user to `%LOCALAPPDATA%\WorkshopSync` (no admin prompt needed), adds Desktop & Start Menu shortcuts, registers `.syncpack` file associations, and includes a standard Windows Uninstaller.
+3. Or download the portable **`WorkshopSync.exe`** / **`WorkshopSync-Windows.zip`** (extract and run `Install-App.bat`).
 
 ### Option 2: Auto-Install From Source (Auto-Installs Prerequisites)
 

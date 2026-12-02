@@ -12,7 +12,7 @@ from typing import Callable
 import urllib.error
 import urllib.request
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "zaylaaurora-byte/WorkshopSync"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -69,8 +69,9 @@ def is_frozen_exe() -> bool:
 
 
 def _pick_release_asset(assets: list[dict]) -> tuple[str, str, int]:
-    """Select preferred Windows asset: WorkshopSync.exe first, else WorkshopSync-Windows.zip."""
-    exe_candidate: tuple[str, str, int] | None = None
+    """Select preferred Windows asset: portable WorkshopSync.exe first, else WorkshopSync-Windows.zip."""
+    portable_exe: tuple[str, str, int] | None = None
+    fallback_exe: tuple[str, str, int] | None = None
     zip_candidate: tuple[str, str, int] | None = None
     for asset in assets:
         if not isinstance(asset, dict):
@@ -81,11 +82,14 @@ def _pick_release_asset(assets: list[dict]) -> tuple[str, str, int]:
         if not name or not url:
             continue
         low = name.lower()
-        if low == "workshopsync.exe" or (low.endswith(".exe") and exe_candidate is None):
-            exe_candidate = (name, url, size)
+        if low == "workshopsync.exe":
+            portable_exe = (name, url, size)
+        elif low.endswith(".exe") and "setup" not in low:
+            if fallback_exe is None:
+                fallback_exe = (name, url, size)
         elif low == "workshopsync-windows.zip" or (low.endswith(".zip") and zip_candidate is None):
             zip_candidate = (name, url, size)
-    return exe_candidate or zip_candidate or ("", "", 0)
+    return portable_exe or fallback_exe or zip_candidate or ("", "", 0)
 
 
 def check_for_update(

@@ -254,13 +254,14 @@ def store_mod_in_vault(
         pass
 
     if not same_loc:
-        tmp_dir = target_dir.parent / f".tmp_{item_id}_{threading.get_ident()}"
-        if tmp_dir.exists():
-            _remove_path_with_retry(tmp_dir)
-        _link_or_copy_tree(source_path, tmp_dir)
-        if target_dir.exists():
-            _remove_path_with_retry(target_dir)
-        _move_path_with_retry(tmp_dir, target_dir)
+        with _VAULT_LOCK:
+            tmp_dir = target_dir.parent / f".tmp_{item_id}_{threading.get_ident()}"
+            if tmp_dir.exists():
+                _remove_path_with_retry(tmp_dir)
+            _link_or_copy_tree(source_path, tmp_dir)
+            if target_dir.exists():
+                _remove_path_with_retry(target_dir)
+            _move_path_with_retry(tmp_dir, target_dir)
 
     disk_bytes = _get_dir_size_bytes(target_dir)
     with _VAULT_LOCK:
@@ -886,10 +887,115 @@ def _is_mod_entry(entry: Path, is_paradox: bool) -> bool:
     return False
 
 
-def _plan_clean_switch(dest_dir: Path, app_id: str) -> tuple[list[Path], list[Path], list[str]]:
+def _read_pz_mod_display_name(mod_folder: Path) -> str:
+    """Read `name=` from Project Zomboid's `mod.info` if present."""
+    for rel in ("mod.info", "42/mod.info", "common/mod.info"):
+        info_path = mod_folder / rel
+        if info_path.is_file():
+            try:
+                for line in info_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if stripped.lower().startswith("name="):
+                        val = stripped.split("=", 1)[1].strip()
+                        if val:
+                            return val
+            except OSError:
+                pass
+    return ""
+
+
+def scan_installed_game_mods(
+    dest_dir: Path,
+    app_id: str = "",
+) -> list[dict[str, object]]:
+    """Scan `dest_dir` and return installed mod entries with friendly names, IDs, sizes, and pin/tracked flags."""
+    dest_dir = Path(dest_dir)
+    if not dest_dir.is_dir():
+        return []
+
+    is_paradox = str(app_id or "").strip() in PARADOX_APP_IDS
+    kept_lower = _expand_kept_set(read_kept_mod_names(dest_dir), is_paradox)
+    manifest = load_manifest(dest_dir)
+    active = read_active_game_profile(dest_dir)
+
+    path_to_meta: dict[str, tuple[str, str]] = {}
+    tracked_top: set[str] = set()
+    for iid, entry in manifest.items():
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("clean_name") or entry.get("title") or "").strip()
+        for raw_rel in entry.get("paths") or []:
+            if isinstance(raw_rel, str) and raw_rel.strip():
+                p = _resolve_dest_rel(dest_dir, raw_rel)
+                try:
+                    rel_parts = p.relative_to(dest_dir).parts
+                except ValueError:
+                    rel_parts = ()
+                if rel_parts:
+                    top_low = rel_parts[0].lower()
+                    tracked_top.add(top_low)
+                    path_to_meta.setdefault(top_low, (str(iid), title))
+
+    if active and isinstance(active.get("deployed_paths"), list):
+        for raw_rel in active["deployed_paths"]:
+            if isinstance(raw_rel, str) and raw_rel.strip():
+                p = _resolve_dest_rel(dest_dir, raw_rel)
+                try:
+                    rel_parts = p.relative_to(dest_dir).parts
+                except ValueError:
+                    rel_parts = ()
+                if rel_parts:
+                    tracked_top.add(rel_parts[0].lower())
+
+    try:
+        entries = sorted(dest_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+    dir_names_lower = {p.name.lower() for p in entries if p.is_dir()}
+    results: list[dict[str, object]] = []
+    for entry in entries:
+        if not _is_mod_entry(entry, is_paradox):
+            continue
+        if is_paradox and entry.is_file() and entry.suffix.lower() == ".mod":
+            if entry.stem.lower() in dir_names_lower:
+                continue
+
+        low_name = entry.name.lower()
+        iid, manifest_title = path_to_meta.get(low_name, ("", ""))
+        if not iid:
+            iid = _infer_workshop_id_from_dir(entry) if entry.is_dir() else (
+                entry.stem if entry.stem.isdigit() else ""
+            )
+
+        pz_name = _read_pz_mod_display_name(entry) if entry.is_dir() else ""
+        display_name = pz_name or manifest_title or entry.name
+        size_bytes = _get_dir_size_bytes(entry) if entry.is_dir() else entry.stat().st_size
+
+        results.append(
+            {
+                "folder_name": entry.name,
+                "display_name": display_name,
+                "workshop_id": iid,
+                "size_bytes": int(size_bytes),
+                "is_pinned": low_name in kept_lower,
+                "is_tracked": low_name in tracked_top,
+                "path": entry,
+            }
+        )
+
+    results.sort(key=lambda r: (str(r["display_name"]).lower(), str(r["folder_name"]).lower()))
+    return results
+
+
+def _plan_clean_switch(
+    dest_dir: Path,
+    app_id: str,
+    extra_keep_names: Sequence[str] = (),
+) -> tuple[list[Path], list[Path], list[str]]:
     """Classify existing entries in `dest_dir` into `(remove_paths, backup_paths, kept_names)`."""
     dest_dir = Path(dest_dir)
-    kept_names = read_kept_mod_names(dest_dir)
+    kept_names = list(dict.fromkeys([*read_kept_mod_names(dest_dir), *(str(x).strip() for x in extra_keep_names if str(x).strip())]))
     if not dest_dir.is_dir():
         return [], [], kept_names
 
@@ -985,11 +1091,14 @@ def preview_clean_switch(
     app_id: str,
     target_items: Sequence[WorkshopItem],
     vault_dir: Path,
+    extra_keep_names: Sequence[str] = (),
 ) -> dict[str, object]:
     """Dry-run preview of a Clean Switch showing removals, backups, Vault hits, and downloads."""
     dest_dir = Path(dest_dir)
     vault_dir = Path(vault_dir)
-    remove_paths, backup_paths, kept_names = _plan_clean_switch(dest_dir, app_id)
+    remove_paths, backup_paths, kept_names = _plan_clean_switch(
+        dest_dir, app_id, extra_keep_names=extra_keep_names
+    )
     v_status = check_vault_status(vault_dir, app_id, target_items)
     vault_cached_ids = [it.item_id for it in target_items if v_status.get(it.item_id, ("missing", None))[0] == "cached"]
     download_ids = [it.item_id for it in target_items if v_status.get(it.item_id, ("missing", None))[0] != "cached"]
@@ -1007,12 +1116,15 @@ def clean_game_mods_folder(
     app_id: str,
     vault_dir: Path,
     backup_untracked: bool = True,
+    extra_keep_names: Sequence[str] = (),
 ) -> CleanSwitchResult:
     """Remove tracked mods from `dest_dir` and optionally back up untracked manual mods to Vault."""
     dest_dir = Path(dest_dir)
     vault_dir = Path(vault_dir)
     eff_app = str(app_id or "").strip() or "0"
-    remove_paths, untracked_paths, kept_names = _plan_clean_switch(dest_dir, eff_app)
+    remove_paths, untracked_paths, kept_names = _plan_clean_switch(
+        dest_dir, eff_app, extra_keep_names=extra_keep_names
+    )
 
     if not dest_dir.is_dir():
         return CleanSwitchResult(kept_names=kept_names)
@@ -1278,6 +1390,7 @@ def deploy_collection_from_vault(
     strategy: str = "",
     clean_switch: bool = True,
     backup_untracked: bool = True,
+    extra_keep_names: Sequence[str] = (),
     progress_cb: Callable[[str], None] | None = None,
 ) -> VaultDeployResult:
     """Switch game mods folder cleanly and deploy all cached mods in `result` from the Vault."""
@@ -1298,6 +1411,7 @@ def deploy_collection_from_vault(
             app_id,
             vault_dir,
             backup_untracked=backup_untracked,
+            extra_keep_names=extra_keep_names,
         )
 
     dest_map = compute_item_destinations(dest_dir, app_id, result.items, layout)

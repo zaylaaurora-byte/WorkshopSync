@@ -44,11 +44,28 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path 'dist\WorkshopSync-Windows\*' -DestinationPath 'dist\WorkshopSync-Windows.zip' -Force
 
+      - name: Build Windows Setup Installer (Inno Setup)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/WorkshopSync-Setup.exe
             dist/WorkshopSync.exe
             dist/WorkshopSync-Windows.zip
           generate_release_notes: true

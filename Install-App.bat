@@ -42,7 +42,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "  $sc.IconLocation = \"$Target,0\"; " ^
     "  $sc.Description = 'WorkshopSync — Steam Workshop Collection Downloader & Mod Sync by Off-Script Studios'; " ^
     "  $sc.Save(); " ^
-    "}"
+    "} " ^
+    "New-Item -Path 'HKCU:\Software\Classes\.syncpack' -Force | Out-Null; " ^
+    "Set-ItemProperty -Path 'HKCU:\Software\Classes\.syncpack' -Name '(default)' -Value 'WorkshopSync.SyncPack'; " ^
+    "New-Item -Path 'HKCU:\Software\Classes\WorkshopSync.SyncPack\DefaultIcon' -Force | Out-Null; " ^
+    "Set-ItemProperty -Path 'HKCU:\Software\Classes\WorkshopSync.SyncPack\DefaultIcon' -Name '(default)' -Value \"$Target,0\"; " ^
+    "New-Item -Path 'HKCU:\Software\Classes\WorkshopSync.SyncPack\shell\open\command' -Force | Out-Null; " ^
+    "Set-ItemProperty -Path 'HKCU:\Software\Classes\WorkshopSync.SyncPack\shell\open\command' -Name '(default)' -Value \"`\"$Target`\" `\"%1`\"\""
 
 echo.
 echo [OK] Installed! Launching WorkshopSync...
