@@ -12,7 +12,7 @@ from typing import Callable
 import urllib.error
 import urllib.request
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPO = "zaylaaurora-byte/WorkshopSync"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"

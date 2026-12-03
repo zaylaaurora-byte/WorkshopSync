@@ -2,7 +2,7 @@
 ; Built in CI via: ISCC.exe installer.iss
 
 #define MyAppName "WorkshopSync"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "Off-Script Studios"
 #define MyAppURL "https://github.com/zaylaaurora-byte/WorkshopSync"
 #define MyAppExeName "WorkshopSync.exe"

@@ -10,6 +10,7 @@ import sys
 import threading
 import webbrowser
 from pathlib import Path
+from typing import Sequence
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -19,6 +20,7 @@ from mod_vault import (
     PARADOX_APP_IDS,
     VaultDeployResult,
     check_vault_status,
+    clean_game_mods_folder,
     delete_collection_profile,
     deploy_collection_from_vault,
     export_pz_modlist_preset,

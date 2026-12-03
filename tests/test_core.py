@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import io
 import json
 import os
@@ -174,6 +176,69 @@ class TestCoreHelpers(unittest.TestCase):
             parse_steamcmd_line("ERROR! Timeout downloading item 3543229299"),
             ("timeout", "3543229299", "Timeout"),
         )
+
+    def test_no_undefined_names_across_modules(self) -> None:
+        for py_file in sorted(PROJECT_ROOT.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            defs = set(dir(builtins)) | {
+                "__file__",
+                "__name__",
+                "__doc__",
+                "__package__",
+                "__spec__",
+                "self",
+                "cls",
+            }
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defs.add(node.name)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                            defs.add(a.arg)
+                        if node.args.vararg:
+                            defs.add(node.args.vararg.arg)
+                        if node.args.kwarg:
+                            defs.add(node.args.kwarg.arg)
+                elif isinstance(node, ast.Lambda):
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        defs.add(a.arg)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        defs.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        defs.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    defs.add(node.name)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    defs.add(node.id)
+
+            ann_nodes: set[ast.AST] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.returns:
+                        ann_nodes.update(ast.walk(node.returns))
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        if a.annotation:
+                            ann_nodes.update(ast.walk(a.annotation))
+                    if node.args.vararg and node.args.vararg.annotation:
+                        ann_nodes.update(ast.walk(node.args.vararg.annotation))
+                    if node.args.kwarg and node.args.kwarg.annotation:
+                        ann_nodes.update(ast.walk(node.args.kwarg.annotation))
+                elif isinstance(node, ast.AnnAssign) and node.annotation:
+                    ann_nodes.update(ast.walk(node.annotation))
+
+            undef = sorted(
+                {
+                    node.id
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Load)
+                    and node not in ann_nodes
+                    and node.id not in defs
+                }
+            )
+            self.assertEqual(undef, [], f"Undefined symbol(s) in {py_file.name}: {undef}")
         self.assertEqual(
             parse_steamcmd_line("ERROR! Download item 123456789 failed (No subscription)"),
             ("error", "123456789", "No subscription"),
@@ -937,7 +1002,8 @@ class TestGuiSmoke(unittest.TestCase):
     def test_pyside_dashboard_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        self.assertEqual(APP_VERSION, "2.0.0")
+        self.assertEqual(APP_VERSION, "2.0.1")
+        self.assertTrue(callable(gui_app.clean_game_mods_folder))
 
         with tempfile.TemporaryDirectory() as tmp_env:
             env_root = Path(tmp_env)
@@ -1120,7 +1186,7 @@ class TestGuiSmoke(unittest.TestCase):
                     self.assertEqual(wiz.sum_speed_lbl.text(), "2x Parallel")
                     wiz.close()
 
-                    self.assertEqual(win.version_btn.text(), "v2.0.0")
+                    self.assertEqual(win.version_btn.text(), "v2.0.1")
                     self.assertEqual(win.version_btn.text(), f"v{APP_VERSION}")
                     self.assertTrue(win.update_pill_btn.isHidden())
                     self.assertEqual(win.check_update_btn.text(), "Check for Updates")
